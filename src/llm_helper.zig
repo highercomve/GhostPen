@@ -454,8 +454,9 @@ const ChatModel = struct {
                 std.debug.print("ghostpen-llm: MoE experts of {d} of {d} blocks in system RAM (Settings)\n", .{ n_overrides, blocks });
             }
         }
+        var planned = opts;
         var attempts: usize = 0;
-        const model = while (true) {
+        const model, const ctx = while (true) {
             attempts += 1;
             var mparams = c.llama_model_default_params();
             mparams.n_gpu_layers = ngl;
@@ -468,7 +469,23 @@ const ChatModel = struct {
                 mparams.load_mode = c.LLAMA_LOAD_MODE_NONE;
                 mparams.tensor_buft_overrides = overrides;
             }
-            if (c.llama_model_load_from_file(opts.model.ptr, mparams)) |m| break m;
+            if (c.llama_model_load_from_file(opts.model.ptr, mparams)) |m| {
+                planned.ctx = plan.ctx;
+                if (createContext(m, planned, plan.batches, threads)) |ctx| break .{ m, ctx };
+                c.llama_model_free(m);
+                // The weights fit but the context's buffers don't: llama.cpp's
+                // fit can underestimate them (Inkling 2's compute buffer, with
+                // experts in system RAM, is ~7 GB). More experts go to system
+                // RAM, as when the weights don't fit.
+                if (plan.experts != 0 and ngl >= 999 and n_overrides > 0 and n_overrides < @min(blocks, max_moe_blocks)) {
+                    const more = @min(n_overrides + @max(blocks / 8, 1), blocks);
+                    std.debug.print("ghostpen-llm: no GPU memory left for the context: {d} of {d} blocks' experts in system RAM\n", .{ more, blocks });
+                    n_overrides = writeMoeOverrides(&moe_patterns, &moe_overrides, more);
+                    overrides = &moe_overrides;
+                    continue;
+                }
+                return null;
+            }
             if (ngl == 0) {
                 std.debug.print("ghostpen-llm: could not load the model {s} (unsupported or damaged file)\n", .{opts.model});
                 return null;
@@ -504,12 +521,6 @@ const ChatModel = struct {
             std.debug.print("ghostpen-llm: not enough GPU memory, retrying with {d} layers on the GPU\n", .{ngl});
         };
         errdefer c.llama_model_free(model);
-        var planned = opts;
-        planned.ctx = plan.ctx;
-        const ctx = createContext(model, planned, plan.batches, threads) orelse {
-            c.llama_model_free(model);
-            return null;
-        };
 
         // A resident threadpool (what llama-server does): without one, ggml
         // builds a disposable pool — spawns and joins all the threads — for
