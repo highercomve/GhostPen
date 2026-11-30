@@ -269,9 +269,44 @@ fn segmentWords(arena: std.mem.Allocator, ctx: whisper.Context, seg: c_int) ![]c
     return out.items;
 }
 
+/// A language list ("es,en"): the likeliest of them for `samples`, by
+/// whisper's own detector (it scores every language on the first 30 s).
+/// Short or noisy speech often scores a third language best; restricted to
+/// the ones the speaker uses, the pick is right far more often. Null when
+/// detection fails (the caller falls back to "auto").
+fn pickLanguage(ctx: whisper.Context, samples: []const f32, n_samples: c_int, list: []const u8) ?[]const u8 {
+    if (c.whisper_pcm_to_mel(ctx.handle, samples.ptr, n_samples, threads()) != 0) return null;
+    var probs: [128]f32 = undefined;
+    const n_langs: usize = @intCast(c.whisper_lang_max_id() + 1);
+    if (n_langs > probs.len) return null;
+    if (c.whisper_lang_auto_detect(ctx.handle, 0, threads(), &probs) < 0) return null;
+    var best: ?[]const u8 = null;
+    var best_p: f32 = -1;
+    var it = std.mem.tokenizeAny(u8, list, ", ");
+    while (it.next()) |code| {
+        var buf: [16]u8 = undefined;
+        if (code.len >= buf.len) continue;
+        @memcpy(buf[0..code.len], code);
+        buf[code.len] = 0;
+        const id = c.whisper_lang_id(buf[0..code.len :0].ptr);
+        if (id < 0) continue;
+        const p = probs[@intCast(id)];
+        if (p > best_p) {
+            best_p = p;
+            best = code;
+        }
+    }
+    return best;
+}
+
 fn transcribe(arena: std.mem.Allocator, ctx: whisper.Context, req: Request, samples: []const f32) !void {
     const n_samples = std.math.cast(c_int, samples.len) orelse return error.AudioTooLong;
-    const lang = try arena.dupeZ(u8, if (req.language.len == 0) "auto" else req.language);
+    const asked = if (req.language.len == 0) "auto" else req.language;
+    const chosen = if (std.mem.indexOfScalar(u8, asked, ',') != null)
+        pickLanguage(ctx, samples, n_samples, asked) orelse "auto"
+    else
+        asked;
+    const lang = try arena.dupeZ(u8, chosen);
     const vad: ?[:0]const u8 = if (req.vad) |v| try arena.dupeZ(u8, v) else null;
     // With VAD, whisper.cpp maps segment times back onto the original audio.
     var p = whisper.fullParams(.{ .language = lang, .translate = req.translate, .threads = threads(), .vad_model = vad });
