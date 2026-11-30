@@ -290,7 +290,7 @@ test "repeated blocks consume a fixed byte budget and overflow is sticky" {
 test "initial channels agree with the rendered producer prompt, not answer prose" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]chat_format.Format{ .gemma4, .gemma3, .chatml, .chatml_think, .builtin }) |format| {
+    for ([_]chat_format.Format{ .gemma4, .gemma3, .chatml, .chatml_think, .inkling2, .builtin }) |format| {
         for ([_]bool{ false, true }) |think| {
             var s = Stream.forPrompt(arena.allocator(), format, think);
             const r = chat_format.reasoning(format);

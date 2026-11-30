@@ -1498,11 +1498,32 @@ const Engine = struct {
         while (true) {
             const buf = try arena.alloc(u8, cap);
             var n = c.llama_chat_apply_template(tmpl, &msgs, msgs.len, true, buf.ptr, @intCast(cap));
+            // A template llama.cpp's list doesn't know (Inkling 2's): the
+            // model's own Jinja template renders it, as for a `request`.
+            if (n < 0 and tmpl != null) if (try self.jinjaPrompt(arena, req, user)) |p| return p;
             if (n < 0 and tmpl != null) n = c.llama_chat_apply_template("chatml", &msgs, msgs.len, true, buf.ptr, @intCast(cap));
             if (n < 0) return fail(req.id, "This model's chat format isn't supported.", .{});
             if (@as(usize, @intCast(n)) <= cap) return buf[0..@intCast(n)];
             cap = @intCast(n);
         }
+    }
+
+    /// The system and user turns rendered by the model's Jinja template, or
+    /// null when it has none that parses or can't render them.
+    fn jinjaPrompt(self: *Engine, arena: std.mem.Allocator, req: Request, user: []const u8) Error!?[]const u8 {
+        const templates = self.templates orelse return null;
+        const Msg = struct { role: []const u8, content: []const u8 };
+        const body: struct { messages: []const Msg } = .{ .messages = &.{
+            .{ .role = "system", .content = req.system },
+            .{ .role = "user", .content = user },
+        } };
+        const request = try std.json.Stringify.valueAlloc(arena, body, .{});
+        const turn = templates.begin(self.gpa, request, .{ .think = req.think }, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer turn.deinit(self.gpa);
+        return try arena.dupe(u8, turn.prompt);
     }
 
     fn tokenize(self: *Engine, arena: std.mem.Allocator, text: []const u8) ![]c.llama_token {
@@ -1581,6 +1602,16 @@ const Engine = struct {
                 const m = c.llama_token_to_piece(self.vocab, tok, big.ptr, @intCast(big.len), 0, true);
                 if (m > 0) try out.appendSlice(arena, big[0..@intCast(m)]);
             }
+            // The answer's own end (not an end-of-generation token): dropped,
+            // and the answer is over. A reasoning block ends with the same
+            // marker, so only once that block is closed.
+            if (chat_format.answerEnd(self.format)) |end| if (std.mem.endsWith(u8, out.items, end)) {
+                const r = if (req.think) chat_format.reasoning(self.format) else null;
+                if (r == null or std.mem.indexOf(u8, out.items, r.?.close) != null) {
+                    out.items.len -= end.len;
+                    break;
+                }
+            };
             if (req.channels and out.items.len > @import("ai_stream.zig").max_bytes)
                 return fail(req.id, "{s}", .{@import("ai_stream.zig").limit_message});
             const filtered = if (req.channels and grammar == null) null else filter.visible(out.items);

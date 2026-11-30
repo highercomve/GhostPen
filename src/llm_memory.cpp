@@ -14,6 +14,7 @@
 #include "fit.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -62,7 +63,8 @@ int ghostpen_llm_fit(const char * path, llama_model_params * mparams, llama_cont
     tensor_split.assign(llama_max_devices(), 0.0f);
     std::vector<size_t> margins(llama_max_devices(), margin);
     try {
-        return common_fit_params(path, mparams, cparams, tensor_split.data(), overrides, margins.data(),
+        const std::vector<std::string> paths{path};
+        return common_fit_params(paths, mparams, cparams, tensor_split.data(), overrides, margins.data(),
                                  cparams->n_ctx, nullptr, GGML_LOG_LEVEL_ERROR);
     } catch (...) {
         return 2;

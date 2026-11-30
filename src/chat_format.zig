@@ -15,6 +15,9 @@ pub const Format = enum {
     chatml,
     /// ChatML with a `<think>` block (Qwen3, Qwen3.5).
     chatml_think,
+    /// Inkling 2: `<|message_user|><|content_text|> … <|end_message|>`, the
+    /// thinking effort in a system message, thinking in `<|content_thinking|>`.
+    inkling2,
     /// Whatever llama.cpp's `llama_chat_apply_template` recognizes.
     builtin,
 };
@@ -26,6 +29,7 @@ pub fn detect(template: ?[]const u8) Format {
             return std.mem.indexOf(u8, s, needle) != null;
         }
     }.f;
+    if (has(t, "<|message_model|>") and has(t, "<|content_thinking|>")) return .inkling2;
     if (has(t, "<|turn>")) return .gemma4;
     if (has(t, "<start_of_turn>")) return .gemma3;
     if (has(t, "<|im_start|>")) return if (has(t, "<think>")) .chatml_think else .chatml;
@@ -45,12 +49,24 @@ pub const reasoning_blocks = [_]Reasoning{
     .{ .open = "<think>", .close = "</think>", .opened_by_prompt = true },
     .{ .open = "<reasoning>", .close = "</reasoning>", .opened_by_prompt = false },
     .{ .open = "<|channel>thought", .close = "<channel|>", .opened_by_prompt = true },
+    .{ .open = "<|content_thinking|>", .close = "<|end_message|><|message_model|><|content_text|>", .opened_by_prompt = true },
 };
 
 pub fn reasoning(format: Format) ?Reasoning {
     return switch (format) {
         .gemma4 => reasoning_blocks[2],
         .chatml_think => reasoning_blocks[0],
+        .inkling2 => reasoning_blocks[3],
+        else => null,
+    };
+}
+
+/// The text that ends the answer when it isn't an end-of-generation token
+/// (Inkling 2 closes its message, then samples its end token): the runner
+/// stops there and drops it.
+pub fn answerEnd(format: Format) ?[]const u8 {
+    return switch (format) {
+        .inkling2 => "<|end_message|>",
         else => null,
     };
 }
@@ -74,6 +90,13 @@ pub fn render(arena: std.mem.Allocator, format: Format, system: []const u8, user
         }),
         .chatml, .chatml_think => try std.fmt.allocPrint(arena, "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
             sys, usr, if (format == .chatml) "" else if (think) "<think>\n" else "<think>\n\n</think>\n\n",
+        }),
+        // Its template: system messages, then the thinking effort (0: off),
+        // then the user's; the model's message is opened here.
+        .inkling2 => try std.fmt.allocPrint(arena, "{s}{s}{s}<|message_system|><|content_text|>Thinking effort level: {s}<|end_message|><|message_user|><|content_text|>{s}<|end_message|><|message_model|>{s}", .{
+            if (sys.len > 0) "<|message_system|><|content_text|>" else "", sys, if (sys.len > 0) "<|end_message|>" else "",
+            if (think) "0.9" else "0",                                    usr,
+            if (think) "<|content_thinking|>" else "<|content_text|>",
         }),
         .builtin => null,
     };
@@ -225,6 +248,7 @@ test detect {
     try std.testing.expectEqual(Format.chatml_think, detect("<|im_start|>assistant\n<think>"));
     try std.testing.expectEqual(Format.chatml, detect("<|im_start|>assistant"));
     try std.testing.expectEqual(Format.builtin, detect(null));
+    try std.testing.expectEqual(Format.inkling2, detect("{{ \"<|message_model|>\" }}<|content_thinking|>"));
 }
 
 test render {
@@ -285,4 +309,21 @@ test completeUtf8 {
     try std.testing.expectEqual(@as(usize, 3), completeUtf8("a\xc3\xa9"));
     try std.testing.expectEqual(@as(usize, 1), completeUtf8("a\xe2\x82"));
     try std.testing.expectEqual(@as(usize, 5), completeUtf8("a\xf0\x9f\x98\x80"));
+}
+
+test "Inkling 2: its template's turns, thinking switched by the effort level" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>S<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>U<|end_message|><|message_model|><|content_text|>",
+        (try render(a, .inkling2, "S", "U", false)).?,
+    );
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>U<|end_message|><|message_model|><|content_thinking|>",
+        (try render(a, .inkling2, "", "U", true)).?,
+    );
+    var f: ReasoningFilter = .init(.inkling2, true);
+    try std.testing.expect(f.visible("Madrid, so") == null);
+    try std.testing.expectEqualStrings("Madrid.", f.visible("Madrid, so<|end_message|><|message_model|><|content_text|>Madrid.").?);
 }
