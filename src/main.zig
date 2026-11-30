@@ -830,6 +830,7 @@ pub const Commands = struct {
         captions.settingsChanged();
         dictation.settingsChanged();
         tts.setEngine(args.settings.voiceEngine);
+        tts.setDefaultVoice(args.settings.voice);
         if (before) |b| if (sameHotkeys(b, args.settings)) return;
         const failed = registerHotkeys(arena, args.settings);
         if (failed.len > 0) return oriel.ipc.fail("Settings saved, but a hotkey wasn't registered: {s}", .{failed});
@@ -1741,8 +1742,12 @@ pub fn main(init: std.process.Init) !u8 {
         @import("models.zig").search_dirs = d.others;
     } else |_| {}
     // `ghostpen say [TEXT...]` (src/say.zig): speak aloud, for scripts and agents.
-    if (args.len > 1 and std.mem.eql(u8, args[1], "say"))
+    if (args.len > 1 and std.mem.eql(u8, args[1], "say")) {
+        // The default voice (Settings' `voice`) when speaking here.
+        shared.load(io, gpa);
+        if (shared.get(io, init.arena.allocator())) |s| tts.setDefaultVoice(s.voice) else |_| {}
         return @import("say.zig").run(io, gpa, init.arena.allocator(), init.environ_map, args[2..], tts_ready);
+    }
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             std.debug.print(
@@ -1825,6 +1830,7 @@ pub fn main(init: std.process.Init) !u8 {
             float_captions = s.captions.float;
             float_dictation = s.dictation.float;
             tts.setEngine(s.voiceEngine);
+            tts.setDefaultVoice(s.voice);
         } else |_| {}
     }
     // Android has no floating windows (yet): captions and dictation are pages.

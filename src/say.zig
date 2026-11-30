@@ -26,7 +26,7 @@ pub const usage =
     \\
     \\Options:
     \\  --lang <lang>     Language: en-us, es, fr, ... or "French" (default: guessed)
-    \\  --voice <id>      A voice, e.g. af_heart, ef_dora (default: the language's)
+    \\  --voice <id>      A voice, e.g. af_heart, ef_dora (default: Settings' voice, else the language's)
     \\  --model <id>      The voice model (default: the one downloaded)
     \\  --speed <x>       Speaking rate, 0.25 to 4 (default: 1)
     \\  --out <file>      Write a WAV file instead of speaking; "-" is stdout

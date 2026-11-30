@@ -50,7 +50,17 @@ pub fn languageFor(text: []const u8, lang: []const u8) []const u8 {
 
 /// Whether `id` is a voice of the catalog ("ef_dora"; not "auto" or "alloy").
 pub fn knownVoice(id: []const u8) bool {
-    return tts.findVoice(id) != null;
+    return tts.findVoice(id) != null or isClone(id);
+}
+
+/// Whether `id` is a cloned voice: a recording in `<tts dir>/voices/`
+/// ("ramona.wav" is "ramona"), read by Qwen3-TTS instead of Kokoro.
+pub fn isClone(id: []const u8) bool {
+    if (!ready or !tts.validCloneId(id)) return false;
+    var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    const p = tts.clonePath(fba.allocator(), id) catch return false;
+    return p != null;
 }
 
 /// Whether `id` is a model of the catalog ("kokoro-82m-q8_0").
@@ -195,12 +205,14 @@ fn copyInto(buf: []u8, text: []const u8) []const u8 {
 
 fn label(id: []const u8) []const u8 {
     if (tts.findModel(id)) |m| return m.label;
+    if (tts.findCloneModel(id)) |m| return m.label;
     if (tts.findVoice(id)) |v| return v.label;
     return id;
 }
 
 fn present(id: []const u8) bool {
     if (tts.findModel(id)) |m| return tts.modelPresent(m);
+    if (tts.findCloneModel(id)) |m| return tts.cloneModelPresent(m);
     if (tts.findVoice(id)) |v| return tts.voicePresent(v);
     return false;
 }
@@ -241,6 +253,9 @@ pub fn speakMessage(err: anyerror) []const u8 {
         error.VoiceFailed => "Could not load the voice: delete it in Settings → Voices and download it again.",
         error.LanguageFailed => "The voice can't read this language.",
         error.NothingToSay => "There is nothing to read in this text.",
+        error.NoCloneModel => "The model for cloned voices is not downloaded yet (Settings → Voices).",
+        error.UnsupportedLanguage => "The cloned voice can't read this language.",
+        error.SpeakerFailed => "Could not read the cloned voice's recording (voices folder): use a WAV, MP3 or FLAC.",
         else => "Could not generate or play the voice. Try reading again.",
     };
 }
@@ -278,6 +293,29 @@ pub fn setEngine(engine: []const u8) void {
     engine_setting = engine_buf[0..n];
 }
 
+/// Settings' `voice`, the default voice (the app sets it at start and on
+/// every save; `ghostpen say --local` at its start).
+pub var voice_setting: []const u8 = "";
+var voice_buf: [64]u8 = undefined;
+
+pub fn setDefaultVoice(voice: []const u8) void {
+    const n = if (voice.len <= voice_buf.len) voice.len else 0;
+    @memcpy(voice_buf[0..n], voice[0..n]);
+    voice_setting = voice_buf[0..n];
+}
+
+/// The voice for `req` read in `lang`: the one asked for, else the default
+/// voice when it reads `lang` (a clone: any language Qwen3-TTS reads; a
+/// Kokoro voice: its own), else "" (the language's Kokoro voice).
+fn chosenVoice(req: Request, lang: []const u8) []const u8 {
+    if (req.voice.len > 0) return req.voice;
+    const d = voice_setting;
+    if (d.len == 0) return "";
+    if (isClone(d)) return if (tts.cloneReads(lang)) d else "";
+    if (tts.findVoice(d)) |v| if (std.mem.eql(u8, v.lang, lang)) return d;
+    return "";
+}
+
 /// The device's own voices read (Android's TextToSpeech): chosen, or "auto"
 /// on a phone with no Kokoro model downloaded yet (nothing to wait for).
 fn useSystemVoice(req: Request) bool {
@@ -305,7 +343,23 @@ fn plan(req: Request) Plan {
 
 /// The Kokoro plan for `req` read in `lang`: the voice, and what must be
 /// downloaded first.
-fn kokoroPlan(req: Request, lang: []const u8) Plan {
+fn kokoroPlan(asked: Request, lang: []const u8) Plan {
+    var req = asked;
+    req.voice = chosenVoice(asked, lang);
+    // A cloned voice: Qwen3-TTS reads it; its model is all there is to fetch.
+    if (isClone(req.voice)) {
+        var clone_model: []const u8 = "";
+        for (&tts.clone_models) |*m| {
+            if (tts.cloneModelPresent(m)) break;
+        } else clone_model = tts.clone_models[0].id;
+        return .{
+            .lang = lang,
+            .voice = req.voice,
+            .model_id = clone_model,
+            .voice_id = "",
+            .options = .{ .voice = req.voice, .lang = lang, .speed = req.speed },
+        };
+    }
     const voice = if (req.voice.len > 0) req.voice else voiceFor(lang);
     var model_id: []const u8 = "";
     if (req.model.len > 0) {
@@ -503,9 +557,10 @@ fn note(progress: Progress, comptime fmt: []const u8, args: anytype) void {
 
 /// The speech for `req` as samples (`ghostpen say --out`, `POST
 /// /v1/audio/speech`), downloading the model and the voice first like `say`.
-/// Always Kokoro: the device's own voices cannot hand over samples. It
-/// plays nothing and never cuts a reading short: it takes its turn behind
-/// the one in progress (and a reading started meanwhile waits for it).
+/// Kokoro, or Qwen3-TTS for a cloned voice (the device's own voices cannot
+/// hand over samples). It plays nothing and never cuts a reading short: it
+/// takes its turn behind the one in progress (and a reading started
+/// meanwhile waits for it).
 /// Caller frees with `Audio.deinit(gpa)`.
 pub fn synthesize(gpa: std.mem.Allocator, req: Request, progress: Progress) !tts.Audio {
     if (!ready) return error.NoDataDir;
@@ -545,6 +600,9 @@ pub const Entry = struct {
 pub const CatalogInfo = struct {
     models: []Entry,
     voices: []Entry,
+    /// The cloned voices: recordings in `<tts dir>/voices/` (id = file name),
+    /// read by the clone model listed in `models`.
+    clones: []Entry,
     /// The phoneme data the engine reads (bundled with GhostPen, or the system's).
     espeak_ready: bool,
     /// Where it was found ("" when not).
@@ -561,6 +619,7 @@ pub const CatalogInfo = struct {
 
 fn modelNote(id: []const u8) []const u8 {
     if (std.mem.eql(u8, id, "kokoro-82m-q8_0")) return "every voice reads it · this is the default";
+    if (tts.findCloneModel(id) != null) return "reads cloned voices (a recording in the voices folder) · a GPU is recommended";
     if (std.mem.eql(u8, id, "kokoro-82m-f16")) return "slightly fuller sound";
     return "";
 }
@@ -570,11 +629,18 @@ fn modelNote(id: []const u8) []const u8 {
 pub fn catalog(arena: std.mem.Allocator) !CatalogInfo {
     if (!ready) return error.NoDataDir;
     const st = tts.status();
-    const models = try arena.alloc(Entry, st.models.len);
-    for (st.models, models) |m, *e| {
+    const models = try arena.alloc(Entry, st.models.len + st.clone_models.len);
+    for (st.models, models[0..st.models.len]) |m, *e| {
         const size = tts.findModel(m.id).?.size;
         e.* = .{ .id = m.id, .label = m.label, .note = modelNote(m.id), .size = size, .downloaded = m.present };
     }
+    for (st.clone_models, models[st.models.len..]) |m, *e| {
+        const cm = tts.findCloneModel(m.id).?;
+        e.* = .{ .id = m.id, .label = m.label, .note = modelNote(m.id), .size = cm.size + cm.mmproj_size, .downloaded = m.present };
+    }
+    const clone_ids = try tts.cloneVoices(arena);
+    const clones = try arena.alloc(Entry, clone_ids.len);
+    for (clone_ids, clones) |id, *e| e.* = .{ .id = id, .label = id, .note = "cloned voice", .downloaded = true };
     const voices = try arena.alloc(Entry, st.voices.len);
     for (st.voices, voices) |v, *e| {
         const size = tts.findVoice(v.id).?.size;
@@ -583,6 +649,7 @@ pub fn catalog(arena: std.mem.Allocator) !CatalogInfo {
     return .{
         .models = models,
         .voices = voices,
+        .clones = clones,
         .espeak_ready = st.espeak_data != null,
         .espeak_source = if (st.espeak_data) |d| try arena.dupe(u8, d) else "",
         .backend = try arena.dupe(u8, st.backend),
@@ -634,6 +701,19 @@ test "the language guesser keeps GhostPen's cases (oriel.tts.guessLanguage)" {
     try std.testing.expectEqualStrings("es", languageFor("¿Cómo está la señal?", "auto"));
     try std.testing.expectEqualStrings("zh", languageFor("今天天气很好。", ""));
     try std.testing.expectEqualStrings("ja", languageFor("今日はとても良い天気です", ""));
+}
+
+test "the default voice: asked-for first, a Kokoro default only in its language" {
+    const t = std.testing;
+    defer setDefaultVoice("");
+    setDefaultVoice("");
+    try t.expectEqualStrings("", chosenVoice(.{ .text = "hola" }, "es"));
+    setDefaultVoice("ef_dora");
+    try t.expectEqualStrings("ef_dora", chosenVoice(.{ .text = "hola" }, "es"));
+    try t.expectEqualStrings("", chosenVoice(.{ .text = "hello" }, "en-us"));
+    try t.expectEqualStrings("af_heart", chosenVoice(.{ .text = "hello", .voice = "af_heart" }, "en-us"));
+    setDefaultVoice("not-a-voice");
+    try t.expectEqualStrings("", chosenVoice(.{ .text = "hola" }, "es"));
 }
 
 test "the catalog keeps GhostPen's file names (downloads from earlier builds stay usable)" {

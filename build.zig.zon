@@ -6,8 +6,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .oriel = .{
-            .url = "git+https://github.com/highercomve/Oriel?ref=v0.20.18#cdaa704dc99f0e068c91ef7707d42c403d533cce",
-            .hash = "oriel-0.20.18-K1NO5cDjAAE1Q8qZ_lz8tDB4uDl53kkaZRaVEv7krDtL",
+            .url = "git+https://github.com/highercomve/Oriel?ref=v0.20.20#a81393345329764390247ea01288f8aefe7671de",
+            .hash = "oriel-0.20.20-K1NO5cJjAQGOo-6YNY7OaMPZvZ850lxqc8hsEXGitypP",
         },
         .zigimg = .{
             .url = "git+https://github.com/zigimg/zigimg#b99b9d48899e90ef330f143b096e31cc245ea70a",

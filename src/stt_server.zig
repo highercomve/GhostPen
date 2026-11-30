@@ -20,8 +20,9 @@
 //!   Kokoro voice: a JSON body `{"input", "voice"?, "response_format"?,
 //!   "speed"?, "model"?}` plus `"lang"?` (an espeak language or a translate
 //!   target; guessed from the text when absent). `voice` is a GhostPen voice
-//!   id (`af_heart`, `ef_dora`); "auto", an OpenAI name (`alloy`) or any
-//!   other id means the language's voice. The answer is the audio, not
+//!   id (`af_heart`, `ef_dora`) or a cloned voice's (a recording in the
+//!   voices folder, read by Qwen3-TTS); "auto", an OpenAI name (`alloy`) or
+//!   any other id means the language's voice. The answer is the audio, not
 //!   played: `audio/wav` (`response_format` `wav`, the default) or
 //!   `audio/pcm` (`pcm`: raw s16le mono, 24 kHz); mp3, opus, aac and flac
 //!   are refused with a 400. It takes its turn behind what is being read
@@ -405,7 +406,8 @@ const max_speech_input = 50_000;
 const speech_formats = .{ "wav", "pcm" };
 
 /// A GhostPen voice id from OpenAI's `voice`: the id itself when the catalog
-/// has it, else "" (the language's voice): "auto", `alloy`, `nova`...
+/// has it or it is a cloned voice, else "" (the language's voice): "auto",
+/// `alloy`, `nova`...
 fn speechVoice(name: []const u8) []const u8 {
     const v = std.mem.trim(u8, name, " \t\r\n");
     return if (tts.knownVoice(v)) v else "";

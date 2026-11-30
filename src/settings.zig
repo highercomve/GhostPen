@@ -167,6 +167,10 @@ pub const Settings = struct {
     /// Voices), "system" (the device's own: Android's TextToSpeech), or
     /// "auto" (Android: the device's until a Kokoro model is downloaded).
     voiceEngine: []const u8 = "auto",
+    /// The voice text is read in when none is asked for ("" = each
+    /// language's own Kokoro voice): a cloned voice (Settings → Voices) reads
+    /// every language it can, a Kokoro voice only its own language.
+    voice: []const u8 = "",
 
     /// The active profile, or the first one, or the built-in default.
     pub fn showResults(self: Settings) bool {
