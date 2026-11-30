@@ -59,16 +59,21 @@ echo "Building GhostPen $version: oriel package ${args[*]}"
 oriel package "${args[@]}"
 [ -f "$appimage" ] || { echo "error: $appimage was not produced" >&2; exit 1; }
 
-# Just built by nvcc: keep it for the next build.
-if [[ " ${args[*]} " == *" -Dcuda "* ]] && [ -n "$cuda_cache" ] && [ -f zig-out/bin/libggml-cuda.so ]; then
-  mkdir -p "$(dirname "$cuda_cache")"
-  cp zig-out/bin/libggml-cuda.so "$cuda_cache"
-  echo "Cached libggml-cuda.so in $cuda_cache"
-fi
-
 # The CLI from inside the AppImage (the one built with it).
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 (cd "$tmp" && "$here/$appimage" --appimage-extract usr/bin/ghostpen-cli >/dev/null)
+
+# Just built by nvcc: keep it for the next build. Taken from the AppImage:
+# `oriel package` doesn't refresh zig-out/bin/libggml-cuda.so, so the copy
+# there can be an older build's.
+if [[ " ${args[*]} " == *" -Dcuda "* ]] && [ -n "$cuda_cache" ]; then
+  (cd "$tmp" && "$here/$appimage" --appimage-extract usr/bin/libggml-cuda.so >/dev/null)
+  if [ -f "$tmp/squashfs-root/usr/bin/libggml-cuda.so" ]; then
+    mkdir -p "$(dirname "$cuda_cache")"
+    cp "$tmp/squashfs-root/usr/bin/libggml-cuda.so" "$cuda_cache"
+    echo "Cached libggml-cuda.so in $cuda_cache"
+  fi
+fi
 
 # Stop the running copy (the AppImage runtime and the app inside it).
 if pgrep -x ghostpen >/dev/null; then
