@@ -76,6 +76,13 @@ if [[ " ${args[*]} " == *" -Dcuda "* ]] && [ -n "$cuda_cache" ]; then
 fi
 
 # Stop the running copy (the AppImage runtime and the app inside it).
+if systemctl --user is-active --quiet ghostpen-app 2>/dev/null; then
+  echo "Stopping the running GhostPen"
+  inner='^/tmp/\.mount_[^/]*/usr/bin/ghostpen'
+  pkill -f "$inner" || true
+  for _ in $(seq 50); do pgrep -f "$inner" >/dev/null || break; sleep 0.1; done
+  systemctl --user stop ghostpen-app 2>/dev/null || true
+fi
 if pgrep -x ghostpen >/dev/null; then
   echo "Stopping the running GhostPen"
   # The app inside the AppImage first, then the runtime: a runtime stopped at
@@ -101,13 +108,28 @@ if [ -z "${NO_RESTART:-}" ]; then
   # A plain launch only starts the tray. Open a window so the restart is
   # visible, and detach from the invoking terminal before it exits.
   [ "$#" -gt 0 ] || set -- --settings
-  nohup setsid ~/.local/bin/ghostpen "$@" >>"$log" 2>&1 </dev/null &
-  launch_pid=$!
-  sleep 2
-  if ! kill -0 "$launch_pid" 2>/dev/null; then
-    echo "error: GhostPen exited during startup (log: $log)" >&2
-    tail -n 20 "$log" >&2
-    exit 1
+  # In its own systemd user unit when there is one: setsid doesn't leave the
+  # caller's cgroup, so stopping that (a terminal's or an agent's session
+  # scope) took GhostPen down with it.
+  if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user reset-failed ghostpen-app 2>/dev/null || true
+    systemd-run --user --quiet --unit=ghostpen-app --collect -p KillMode=process \
+      -p StandardOutput=append:"$log" -p StandardError=append:"$log" ~/.local/bin/ghostpen "$@"
+    sleep 2
+    if ! systemctl --user is-active --quiet ghostpen-app; then
+      echo "error: GhostPen exited during startup (log: $log)" >&2
+      tail -n 20 "$log" >&2
+      exit 1
+    fi
+  else
+    nohup setsid ~/.local/bin/ghostpen "$@" >>"$log" 2>&1 </dev/null &
+    launch_pid=$!
+    sleep 2
+    if ! kill -0 "$launch_pid" 2>/dev/null; then
+      echo "error: GhostPen exited during startup (log: $log)" >&2
+      tail -n 20 "$log" >&2
+      exit 1
+    fi
   fi
   echo "Started GhostPen (log: $log)"
 fi
