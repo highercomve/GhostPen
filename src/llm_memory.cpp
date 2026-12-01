@@ -12,8 +12,11 @@
 #include "llama-ext.h"
 #include "ggml-backend.h"
 #include "fit.h"
+#include "gguf.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -69,6 +72,28 @@ int ghostpen_llm_fit(const char * path, llama_model_params * mparams, llama_cont
     } catch (...) {
         return 2;
     }
+}
+
+// The bytes of each block's MoE expert tensors (`blk.N.ffn_*exps*`) in the
+// GGUF at `path`, into `out[N]` for N < n (zeroed first). False when the
+// file can't be read.
+bool ghostpen_llm_expert_bytes(const char * path, uint64_t * out, size_t n) {
+    if (path == nullptr || out == nullptr) return false;
+    for (size_t i = 0; i < n; i++) out[i] = 0;
+    gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path, params);
+    if (g == nullptr) return false;
+    const int64_t count = gguf_get_n_tensors(g);
+    for (int64_t i = 0; i < count; i++) {
+        const char * name = gguf_get_tensor_name(g, i);
+        if (std::strncmp(name, "blk.", 4) != 0 || std::strstr(name, ".ffn_") == nullptr || std::strstr(name, "exps") == nullptr) continue;
+        char * end = nullptr;
+        const unsigned long blk = std::strtoul(name + 4, &end, 10);
+        if (end == name + 4 || *end != '.' || blk >= n) continue;
+        out[blk] += gguf_get_tensor_size(g, i);
+    }
+    gguf_free(g);
+    return true;
 }
 
 } // extern "C"

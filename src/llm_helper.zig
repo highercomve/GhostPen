@@ -86,6 +86,10 @@ const Options = struct {
     /// The shortest context the planner may shorten `ctx` to so the model
     /// fits on the GPU (`--min-ctx`; at least `min_fit_ctx`).
     min_ctx: u32 = 0,
+    /// llama.cpp's op offload: prompt batches run the system-RAM experts'
+    /// matmuls on the GPU, through a staging buffer the size of several
+    /// blocks' experts. The plan turns it off for looped models (`planLooped`).
+    op_offload: bool = true,
 };
 
 /// Prompt batch and micro-batch (llama.cpp's -b / -ub): the batch also
@@ -442,7 +446,7 @@ const ChatModel = struct {
         var ngl = plan.ngl;
         var overrides = plan.overrides;
         var n_overrides = plan.n_overrides;
-        const blocks: usize = @intCast(@max(plan.layers, 0));
+        const blocks: usize = if (plan.blocks > 0) plan.blocks else @intCast(@max(plan.layers, 0));
         if (gpus > 0 and plan.experts != 0 and opts.moe_pct > 0) {
             // Rounded up, so even a small percentage does something; never
             // fewer than the plan already holds back.
@@ -471,6 +475,7 @@ const ChatModel = struct {
             }
             if (c.llama_model_load_from_file(opts.model.ptr, mparams)) |m| {
                 planned.ctx = plan.ctx;
+                planned.op_offload = plan.op_offload;
                 if (createContext(m, planned, plan.batches, threads)) |ctx| break .{ m, ctx };
                 c.llama_model_free(m);
                 // The weights fit but the context's buffers don't: llama.cpp's
@@ -609,6 +614,7 @@ const ChatModel = struct {
         cparams.type_k = opts.kv_type;
         cparams.type_v = opts.kv_type;
         cparams.flash_attn_type = opts.flash_attn;
+        cparams.op_offload = opts.op_offload;
         // Sliding-window layers (Gemma) cache only their window, not the
         // whole context: llama.cpp's default sizes them for every token,
         // 22 GB for Gemma 4 12B at 128k, so the context never fit. The
@@ -1247,6 +1253,9 @@ const Plan = struct {
     /// GPU bytes llama.cpp counts for the load (0: estimated) and free.
     need: u64 = 0,
     free: u64 = 0,
+    /// The blocks in the file (`layers` counts a looped model's passes).
+    blocks: usize = 0,
+    op_offload: bool = true,
 };
 
 /// llama.cpp's fit (src/llm_memory.cpp).
@@ -1296,14 +1305,28 @@ fn planLoad(opts: Options, gpus: usize, extra: u64) Plan {
     const layers = c.llama_model_n_layer(dry);
     var arch: [64]u8 = undefined;
     const n = c.llama_model_meta_val_str(dry, "general.architecture", &arch, arch.len);
-    const experts = if (n > 0) metaInt(dry, "{s}.expert_count", arch[0..@intCast(n)]) else 0;
+    const arch_name = if (n > 0) arch[0..@intCast(n)] else "";
+    const experts = if (n > 0) metaInt(dry, "{s}.expert_count", arch_name) else 0;
+    const block_count = if (n > 0) metaInt(dry, "{s}.block_count", arch_name) else 0;
+    const blocks: usize = @intCast(if (block_count > 0) block_count else @max(layers, 0));
     var n_ctx = want;
     while (true) : (n_ctx = @max(n_ctx / 2, floor)) {
         for (batch_ladder) |b| {
             const need = dryRunGpu(dry, opts, n_ctx, b) orelse return planEstimated(opts, free, room);
-            if (need <= room) return .{ .ctx = n_ctx, .batches = b, .ngl = 999, .layers = layers, .experts = experts, .need = need, .free = free };
+            if (need <= room) return .{ .ctx = n_ctx, .batches = b, .ngl = 999, .layers = layers, .experts = experts, .need = need, .free = free, .blocks = blocks };
         }
         if (n_ctx <= floor) break;
+    }
+    if (experts != 0 and n > 0) {
+        if (loopOf(dry, arch_name, blocks)) |loop| {
+            if (planLooped(dry, opts, want, room, blocks, loop)) |p| {
+                var looped = p;
+                looped.layers = layers;
+                looped.experts = experts;
+                looped.free = free;
+                return looped;
+            }
+        }
     }
     var split = planFit(opts, want, extra) orelse planEstimated(opts, free, room);
     // The fit counts the output layer too.
@@ -1311,8 +1334,84 @@ fn planLoad(opts: Options, gpus: usize, extra: u64) Plan {
     split.layers = layers;
     split.experts = experts;
     split.free = free;
+    split.blocks = blocks;
     return split;
 }
+
+/// A looped model's blocks: those in [start, end) run `count` times per
+/// token (Inkling 2: 6..18, three times).
+const Loop = struct { start: usize, end: usize, count: usize };
+
+fn loopOf(dry: *c.llama_model, arch: []const u8, blocks: usize) ?Loop {
+    const count = metaInt(dry, "{s}.loop.count", arch);
+    const start = metaInt(dry, "{s}.loop.start", arch);
+    const end = metaInt(dry, "{s}.loop.end", arch);
+    if (count < 2 or start < 0 or end <= start or @as(usize, @intCast(end)) > blocks) return null;
+    return .{ .start = @intCast(start), .end = @intCast(end), .count = @intCast(count) };
+}
+
+/// The bytes of each block's experts (src/llm_memory.cpp).
+extern fn ghostpen_llm_expert_bytes(path: [*:0]const u8, out: [*]u64, n: usize) bool;
+
+/// A looped MoE model too big for the GPU. Its looped blocks' experts are
+/// read once per pass, `count` times per token: from system RAM that is
+/// what generation waits on (Inkling 2 at 20 tok/s with every expert there,
+/// 34 with the looped ones on the GPU, on a 12 GB card). So op offload is
+/// off — its staging buffer (~7 GB) is what the experts would need — and
+/// the GPU holds the looped blocks' experts first, then the others', as
+/// far as they fit; the rest go to system RAM (`moe_order`). Long prompts
+/// are slower (142 against 353 tok/s), the price of faster answers. Null
+/// when llama.cpp can't size the load or not even the model without its
+/// experts fits.
+fn planLooped(dry: *c.llama_model, opts: Options, want: u32, room: u64, blocks: usize, loop: Loop) ?Plan {
+    if (blocks == 0 or blocks > moe_order.len) return null;
+    var bytes: [128]u64 = undefined;
+    if (!ghostpen_llm_expert_bytes(opts.model.ptr, &bytes, blocks)) return null;
+    var experts_total: u64 = 0;
+    for (bytes[0..blocks]) |b| experts_total += b;
+    if (experts_total == 0) return null;
+    // The load with every weight on the GPU, without op offload: less the
+    // experts, what the model needs there whatever goes to system RAM.
+    var no_offload = opts;
+    no_offload.op_offload = false;
+    const all = dryRunGpu(dry, no_offload, want, Batches.small) orelse return null;
+    const base = all -| experts_total;
+    if (base >= room) return null;
+    // The order blocks' experts go to system RAM in: the others, then the
+    // looped ones (each group from the last block back).
+    var i: usize = 0;
+    for ([_]bool{ false, true }) |looped| {
+        var b = blocks;
+        while (b > 0) {
+            b -= 1;
+            if ((b >= loop.start and b < loop.end) != looped) continue;
+            moe_order[i] = @intCast(b);
+            i += 1;
+        }
+    }
+    // The GPU keeps the order's tail (the looped blocks first) while it fits.
+    var left = room - base;
+    var n_ram: usize = blocks;
+    while (n_ram > 0 and bytes[moe_order[n_ram - 1]] <= left) {
+        left -= bytes[moe_order[n_ram - 1]];
+        n_ram -= 1;
+    }
+    moe_blocks = blocks;
+    const written = writeMoeOverrides(&looped_patterns, &looped_overrides, n_ram);
+    std.debug.print("ghostpen-llm: a looped model (blocks {d}-{d}, {d} passes): op offload off, the experts of {d} of {d} blocks in system RAM, looped blocks' on the GPU first\n", .{ loop.start, loop.end - 1, loop.count, written, blocks });
+    return .{
+        .ctx = want,
+        .ngl = 999,
+        .overrides = if (written > 0) &looped_overrides else null,
+        .n_overrides = written,
+        .blocks = blocks,
+        .op_offload = false,
+    };
+}
+
+/// The looped plan's overrides: they must live through the load.
+var looped_patterns: [128][96]u8 = undefined;
+var looped_overrides: [129]c.llama_model_tensor_buft_override = undefined;
 
 /// The GPU bytes of a dry-run context on `model` (loaded `no_alloc`), or
 /// null when llama.cpp can't size it.
@@ -1385,9 +1484,20 @@ fn fileBytes(path: ?[:0]const u8) u64 {
 /// (NUL-terminated: llama.cpp reads them as C strings); their count. At
 /// most as many as `patterns` holds: a model with more blocks keeps the
 /// later blocks' experts on the GPU.
+/// The order blocks' experts go to system RAM in (`writeMoeOverrides`):
+/// block order, unless a plan chose one (`planLooped`) for its first
+/// `moe_blocks` entries.
+var moe_order: [128]u8 = blk: {
+    var o: [128]u8 = undefined;
+    for (&o, 0..) |*x, i| x.* = @intCast(i);
+    break :blk o;
+};
+var moe_blocks: usize = 0;
+
 fn writeMoeOverrides(patterns: *[128][96]u8, overrides: *[129]c.llama_model_tensor_buft_override, n: usize) usize {
     var written: usize = 0;
-    for (0..@min(n, patterns.len)) |bi| {
+    for (0..@min(n, patterns.len)) |i| {
+        const bi: usize = if (i < moe_blocks) moe_order[i] else i;
         const p = std.fmt.bufPrint(&patterns[written], "blk\\.{d}{s}", .{ bi, ffn_exps_regex }) catch continue;
         patterns[written][p.len] = 0;
         overrides[written] = .{ .pattern = &patterns[written], .buft = c.ggml_backend_cpu_buffer_type() };
