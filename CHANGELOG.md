@@ -2,6 +2,38 @@
 
 This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
+## [0.5.4] - 2026-12-01
+
+### Added
+
+- Inkling 2 runs as a local model. Its turns, thinking effort and reasoning
+  block are rendered and filtered like the other families', and its answer
+  ends at `<|end_message|>`. A chat template llama.cpp's built-in list
+  doesn't know is rendered by the model's own Jinja template instead of
+  ChatML.
+- Cloned voices: a recording in the voices folder is a voice read by
+  Qwen3-TTS, and Settings' voice is the default for reading, `say` and
+  `/v1/audio/speech`.
+- A transcription language list ("es,en") picks the likeliest of those
+  languages.
+- `scripts/install.sh` installs a release's AppImage for the user in one
+  command (the -cuda one when an NVIDIA GPU is present), checked against
+  SHA256SUMS, with the CLI, a menu entry and icons; `--uninstall` removes
+  them.
+
+### Changed
+
+- Looped MoE models (Inkling 2) too big for the GPU keep the looped blocks'
+  experts on the GPU first, since those blocks run several times per token,
+  and use llama.cpp's op offload only when a measured split fits it.
+  Inkling 2 Mini on a 12 GB card at 8k: 37 tok/s generating instead of 21.
+- When a local model's weights load but its context doesn't, it loads again
+  with more experts in system RAM.
+- The local install runs GhostPen in its own systemd user unit, so it no
+  longer stops with the terminal or agent session that started it, and
+  caches the libggml-cuda.so the AppImage was built with.
+- Built on Oriel 0.20.21 (llama.cpp b12870).
+
 ## [0.5.3] - 2026-11-17
 
 ### Fixed
