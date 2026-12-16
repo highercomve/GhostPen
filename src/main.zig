@@ -388,14 +388,24 @@ pub const AiProgress = struct {
     tok_s: f32 = 0,
 };
 
+/// Emit the first ai-progress event for a request about to run, so the menu
+/// leaves "Starting…" at once, and return the model name to report. A
+/// connected service is one request ("waiting"); the built-in model streams,
+/// so it reads "loading" until it's in memory, then "reading".
+fn emitFirstProgress(profile: settings_mod.Profile) []const u8 {
+    const local = profile.isLocal();
+    const model = if (local) localModelName(profile.model) else profile.name;
+    const first: []const u8 = if (!local) "waiting" else if (local_llm.loaded()) "reading" else "loading";
+    events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = first, .model = model }) catch {};
+    return model;
+}
+
 /// A menu action's completion, telling the menu how it goes
 /// (ghostpen://ai-progress). The built-in model streams, so the tokens are
 /// counted as they come; a connected service is one request.
 fn completeWithProgress(arena: std.mem.Allocator, req: ai.Request) ![]const u8 {
     const local = req.profile.isLocal();
-    const model = if (local) localModelName(req.profile.model) else req.profile.name;
-    const first: []const u8 = if (!local) "waiting" else if (local_llm.loaded()) "reading" else "loading";
-    events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = first, .model = model }) catch {};
+    const model = emitFirstProgress(req.profile);
     if (!local) return complete(arena, req);
 
     const Counter = struct {
@@ -906,6 +916,10 @@ pub const Commands = struct {
         var profile = s.activeProfile();
         if (s.ocr.modelOverride.len > 0) profile.model = s.ocr.modelOverride;
         const system = if (std.mem.trim(u8, s.ocr.systemPrompt, " \t\r\n").len > 0) s.ocr.systemPrompt else ai.ocr_system_prompt;
+
+        // Report what's happening now: with no event the menu sits on
+        // "Starting…" for the whole (non-streamed) OCR request.
+        _ = emitFirstProgress(profile);
 
         var diag: ai.Diag = .{};
         const text = ai.complete(io, gpa, arena, .{
