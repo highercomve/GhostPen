@@ -8,6 +8,7 @@ const oriel = @import("oriel");
 const whisper = oriel.whisper;
 const builtin = @import("builtin");
 const llm_models = @import("llm_models.zig");
+const transcript = @import("transcript.zig");
 
 const log = std.log.scoped(.models);
 
@@ -161,16 +162,10 @@ pub fn transcribe(io: std.Io, gpa: std.mem.Allocator, id: []const u8, samples: [
     return gpa.dupe(u8, r.text);
 }
 
-pub const Word = struct { start: f64 = 0, end: f64 = 0, text: []const u8 = "" };
-
-pub const Segment = struct {
-    /// Seconds from the start of the audio.
-    start: f64,
-    end: f64,
-    text: []const u8,
-    /// When asked for: the words and their times (whisper's token timestamps).
-    words: []const Word = &.{},
-};
+// The whisper wire types live in transcript.zig (shared with the runner, so
+// the JSON can't drift); re-exported so models.Word/models.Segment keep working.
+pub const Word = transcript.Word;
+pub const Segment = transcript.Segment;
 
 pub const Transcript = struct {
     segments: []const Segment,
@@ -240,17 +235,7 @@ var tail_mutex: std.Io.Mutex = .init;
 var tail_buf: [2048]u8 = undefined;
 var tail_len: usize = 0;
 
-const Request = struct {
-    id: u64 = 0,
-    cmd: []const u8,
-    model: []const u8 = "",
-    language: []const u8 = "auto",
-    translate: bool = false,
-    segments: bool = false,
-    words: bool = false,
-    vad: ?[]const u8 = null,
-    samples: u64 = 0,
-};
+const Request = transcript.Request;
 
 const Reply = struct {
     id: u64 = 0,

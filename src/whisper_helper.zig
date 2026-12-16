@@ -30,24 +30,15 @@
 const std = @import("std");
 const oriel = @import("oriel");
 const whisper = oriel.whisper;
+const transcript = @import("transcript.zig");
 
 const c = whisper.c;
 
-const Request = struct {
-    id: u64 = 0,
-    cmd: []const u8,
-    model: []const u8 = "",
-    language: []const u8 = "auto",
-    translate: bool = false,
-    segments: bool = false,
-    /// Each segment's words with their times (whisper's token timestamps).
-    words: bool = false,
-    vad: ?[]const u8 = null,
-    samples: u64 = 0,
-};
-
-const Word = struct { start: f64, end: f64, text: []const u8 };
-const Segment = struct { start: f64, end: f64, text: []const u8, words: []const Word = &.{} };
+// Shared with the client (models.zig) via transcript.zig, so the request and
+// the segments it answers with can't drift between the two processes.
+const Request = transcript.Request;
+const Word = transcript.Word;
+const Segment = transcript.Segment;
 
 /// A request line (paths and a language: small).
 const max_line_bytes = 64 * 1024;

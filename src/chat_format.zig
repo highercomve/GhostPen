@@ -95,8 +95,7 @@ pub fn render(arena: std.mem.Allocator, format: Format, system: []const u8, user
         // then the user's; the model's message is opened here.
         .inkling2 => try std.fmt.allocPrint(arena, "{s}{s}{s}<|message_system|><|content_text|>Thinking effort level: {s}<|end_message|><|message_user|><|content_text|>{s}<|end_message|><|message_model|>{s}", .{
             if (sys.len > 0) "<|message_system|><|content_text|>" else "", sys, if (sys.len > 0) "<|end_message|>" else "",
-            if (think) "0.9" else "0",                                    usr,
-            if (think) "<|content_thinking|>" else "<|content_text|>",
+            if (think) "0.9" else "0",                                     usr, if (think) "<|content_thinking|>" else "<|content_text|>",
         }),
         .builtin => null,
     };

@@ -28,8 +28,11 @@ pub const Speaker = struct {
     embedding: []const f32 = &.{},
 };
 
-pub const Word = struct { start: f64, end: f64, text: []const u8 };
+// Shared with the whisper wire types (transcript.zig); the meeting `Segment`
+// below adds a speaker, so it stays local.
+pub const Word = @import("transcript.zig").Word;
 
+// @atlas allow: meeting segments add a speaker; the whisper wire Segment has none.
 pub const Segment = struct {
     /// Seconds from the start of the recording.
     start: f64,

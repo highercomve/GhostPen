@@ -138,7 +138,7 @@ fn platformDataDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map
 /// the user's own words call the settings home): where the model runner
 /// keeps its remembered plans (src/llm_helper.zig). Null come from nowhere:
 /// the helper then plans from scratch every time, as before.
-pub fn configFile(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+fn configFile(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     const base = switch (builtin.os.tag) {
         .windows => env.get("LOCALAPPDATA"),
         .macos => blk: {
