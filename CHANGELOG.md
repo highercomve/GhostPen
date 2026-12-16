@@ -2,6 +2,19 @@
 
 This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
+## [0.5.5] - 2026-12-16
+
+### Fixed
+
+- Extract Text no longer sits on "Starting…" for the whole request: the menu
+  shows at once that it is waiting on the connected service, or loading or
+  reading with the built-in model.
+
+### Changed
+
+- The whisper transcription types (words, segments, runner requests) have
+  one definition shared by the app and its runner, so the two can't drift.
+
 ## [0.5.4] - 2026-12-01
 
 ### Added
