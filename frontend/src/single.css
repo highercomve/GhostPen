@@ -101,7 +101,7 @@
   --reader-line: var(--app-border);
   --reader-accent: var(--app-accent);
   --reader-button: var(--app-accent);
-  --reader-button-ink: #fff;
+  --reader-button-ink: var(--on-accent);
 }
 
 /* No dragging the window by a page's header: the app window has its own title bar. */

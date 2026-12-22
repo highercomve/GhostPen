@@ -16,6 +16,7 @@ const Captions = lazy(() => import("./Captions"));
 const Dictation = lazy(() => import("./Dictation"));
 const Summary = lazy(() => import("./Summary"));
 const Meetings = lazy(() => import("./Meetings"));
+const Research = lazy(() => import("./Research"));
 
 interface Section {
   route: string;
@@ -32,6 +33,7 @@ const SECTIONS: Section[] = [
   { route: "/playground", label: "Playground", icon: "chat", page: () => <Playground /> },
   { route: "/summary", label: "Summarize a link", icon: "link", page: () => <Summary /> },
   { route: "/meetings", label: "Meetings", icon: "meetings", page: () => <Meetings /> },
+  { route: "/research", label: "Research", icon: "search", page: () => <Research /> },
   {
     route: "/captions",
     label: "Captions",

@@ -12,6 +12,7 @@ const Captions = lazy(() => import("./Captions"));
 const Dictation = lazy(() => import("./Dictation"));
 const Summary = lazy(() => import("./Summary"));
 const Meetings = lazy(() => import("./Meetings"));
+const Research = lazy(() => import("./Research"));
 
 function route(): string {
   // "#/settings" → "/settings", default "/"
@@ -25,6 +26,7 @@ function Page({ path }: { path: string }) {
   if (path.startsWith("/dictation")) return <Dictation />;
   if (path.startsWith("/summary")) return <Summary />;
   if (path.startsWith("/meetings")) return <Meetings />;
+  if (path.startsWith("/research")) return <Research />;
   return <Menu />; // "/" and "/actions"
 }
 

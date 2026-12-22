@@ -61,4 +61,10 @@ test {
     _ = @import("research_video.zig");
     _ = @import("research_video_test.zig");
     _ = @import("research_cli.zig");
+    _ = @import("research_ui.zig");
+    _ = @import("research_ui_library.zig");
+    _ = @import("research_ui_capture.zig");
+    _ = @import("research_ui_settings.zig");
+    _ = @import("research_ui_mcp.zig");
+    _ = @import("research_ui_video.zig");
 }

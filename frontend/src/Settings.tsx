@@ -44,6 +44,7 @@ import LocalModels, { CONTEXT_SIZES, DEFAULT_LOCAL, ctxLabel } from "./LocalMode
 import AboutUpdates from "./AboutUpdates";
 import { singleWindow } from "./mode";
 
+import { ResearchSettingsPanel } from "./ResearchSettings";
 import { SECTIONS, type SettingsSection } from "./settingsSections";
 
 function newProfile(): Profile {
@@ -1210,6 +1211,8 @@ export default function Settings() {
       </div>
 
       </div>
+
+      {section === "research" && <div className="settings-panel"><ResearchSettingsPanel /></div>}
 
       <div className="settings-panel" hidden={section !== "general"}>
       {android ? (

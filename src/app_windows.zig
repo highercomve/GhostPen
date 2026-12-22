@@ -33,7 +33,7 @@ fn routeFor(label: []const u8) []const u8 {
     const routes = [_]struct { []const u8, []const u8 }{
         .{ "main", "/actions" },        .{ "settings", "/settings" }, .{ "playground", "/playground" },
         .{ "meetings", "/meetings" },   .{ "summary", "/summary" },   .{ "captions", "/captions" },
-        .{ "dictation", "/dictation" },
+        .{ "dictation", "/dictation" }, .{ "research", "/research" },
     };
     for (routes) |r| if (std.mem.eql(u8, r[0], label)) return r[1];
     return "/actions";

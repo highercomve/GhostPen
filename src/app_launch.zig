@@ -7,9 +7,10 @@ pub fn earlyExit(gpa: std.mem.Allocator, args: []const []const u8, tts_ready: bo
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             std.debug.print(
-                \\Usage: ghostpen [--trigger | --voice-input | --captions | --settings | --playground | --summary | --meetings | --tray]
+                \\Usage: ghostpen [--trigger | --voice-input | --captions | --settings | --playground | --summary | --meetings | --research | --tray]
                 \\       ghostpen say [OPTIONS] [TEXT...]   (speak aloud; `ghostpen say --help`)
                 \\       ghostpen logs [-f | --follow]
+                \\       ghostpen research add|describe|search|grant|revoke|embed|mcp ...   (`ghostpen research --help`)
                 \\
                 \\A running GhostPen receives these flags from later launches, so a
                 \\desktop keybinding can run e.g. `ghostpen --trigger`.

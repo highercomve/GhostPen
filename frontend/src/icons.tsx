@@ -29,10 +29,16 @@ export type IconName =
   | "close"
   | "check"
   | "pointer"
-  | "lock";
+  | "lock"
+  | "search"
+  | "library"
+  | "video";
 // Recording and library controls use the same 24-grid line icons.
 
 const PATHS: Record<IconName, ReactNode> = {
+  search: <><circle cx="10.5" cy="10.5" r="5.5" /><path d="m15 15 5 5" /></>,
+  library: <path d="M4 5h4v14H4zM10 5h4v14h-4zM16 6l3-1 4 13-3 1z" />,
+  video: <><rect x="3" y="5" width="18" height="14" rx="3" /><path d="m10 9 5 3-5 3z" /></>,
   // flask (Playground)
   flask: (
     <>

@@ -11,6 +11,8 @@
   --muted: #9aa0ab;
   --accent: #6d8bff;
   --accent-soft: #2b3354;
+  /* Text on a solid accent fill: dark ink here (6.2:1), white in light mode. */
+  --on-accent: #0b0e16;
   --danger: #ff6b6b;
   --ok: #62d39a;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -28,8 +30,10 @@
     --disabled-fg: #767c88;
     --text: #1b1e24;
     --muted: #6b7280;
-    --accent: #3b6cff;
+    /* A step deeper than #3b6cff so white text on it reaches 5.7:1. */
+    --accent: #2f5be0;
     --accent-soft: #e7edff;
+    --on-accent: #ffffff;
     --danger: #d64545;
     --ok: #1a9d5f;
   }
@@ -839,7 +843,7 @@ label.settings-sub { display: flex; flex-direction: column; }
 /* Unavailable, but calm: a solid soft fill, no outline, muted text at 3:1 or better. The one disabled look. */
 .btn:disabled { background: var(--bg-elev); border-color: transparent; color: var(--disabled-fg); cursor: not-allowed; }
 .btn:disabled:hover { border-color: transparent; }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0e16; font-weight: 600; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, transparent); background: transparent; align-self: flex-start; }
 .btn.danger:hover:not(:disabled) { background: rgba(255, 107, 107, 0.12); border-color: var(--danger); }
 .btn.danger.solid { background: var(--danger); color: #fff; font-weight: 600; }
@@ -849,7 +853,7 @@ label.settings-sub { display: flex; flex-direction: column; }
 .btn.quiet:hover { color: var(--text); border-color: var(--border); }
 /* Download: the main action of a model row; tinted so it reads against the card. */
 .btn.download { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
-.btn.download:hover { background: var(--accent); color: #0b0e16; }
+.btn.download:hover { background: var(--accent); color: var(--on-accent); }
 /* The coloured variants lose their colour when unavailable, like the plain one. */
 .btn.primary:disabled, .btn.download:disabled, .btn.danger:disabled, .btn.danger.solid:disabled {
   background: var(--bg-elev); border-color: transparent; color: var(--disabled-fg); filter: none;
@@ -1700,7 +1704,7 @@ button.page-header-pill:focus-visible { outline: 2px solid var(--accent); outlin
 .llm-actions { align-items: center; }
 .llm-badge { margin-left: 8px; padding: 1px 7px; border-radius: 6px; font-size: 12px; background: var(--accent-soft); color: var(--accent); }
 .llm-badge.vision, .llm-badge.downloaded { background: rgba(34, 160, 107, 0.16); color: var(--ok); }
-.llm-badge.recommended { background: var(--accent); color: #0b0e16; font-weight: 600; }
+.llm-badge.recommended { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 /* The row in use: a state, not a button. */
 .llm-state { padding: 7px 12px; color: var(--ok); font-size: 13px; font-weight: 650; white-space: nowrap; }
 /* Delete sits apart from Use: last in the row, past a divider. */
@@ -1745,7 +1749,7 @@ button.page-header-pill:focus-visible { outline: 2px solid var(--accent); outlin
   --reader-line: var(--border);
   --reader-accent: var(--accent);
   --reader-button: var(--accent);
-  --reader-button-ink: #0b0e16;
+  --reader-button-ink: var(--on-accent);
 }
 .summary {
   height: 100vh;

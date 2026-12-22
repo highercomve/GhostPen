@@ -3,7 +3,7 @@
 export type SettingsSection =
   | "ai" | "models" | "service"
   | "speech" | "captions" | "meetings" | "dictation" | "voices"
-  | "actions" | "general" | "about";
+  | "actions" | "research" | "general" | "about";
 
 /** The group a section sits under in Settings' own nav. */
 export type SettingsGroup = "AI" | "Speech" | "App";
@@ -18,6 +18,7 @@ export const SECTIONS: { id: SettingsSection; group: SettingsGroup; label: strin
   { id: "dictation", group: "Speech", label: "Dictation", hint: "Speak to type", description: "Speak and have the text typed or copied for you." },
   { id: "voices", group: "Speech", label: "Voices", hint: "Read text aloud", description: "The built-in Kokoro voice: download the model and voice packs it reads with." },
   { id: "actions", group: "App", label: "Actions", hint: "Shortcuts and results", description: "Choose how actions start, where results go, and add your own instructions." },
+  { id: "research", group: "App", label: "Research", hint: "Sources, models and MCP access", description: "Choose a vision profile and manage collection access and import helpers." },
   { id: "general", group: "App", label: "General", hint: "Window layout", description: "How GhostPen's windows are arranged." },
   { id: "about", group: "App", label: "About", hint: "Version, system, updates", description: "What's running on this device, how copy and paste work here, and updates." },
 ];

@@ -17,6 +17,7 @@ const store = @import("store.zig");
 const captions = @import("captions.zig");
 const dictation = @import("dictation.zig");
 const meetings = @import("meetings.zig");
+const research_ui = @import("research_ui.zig");
 const local_llm = @import("local_llm.zig");
 const tts = @import("tts.zig");
 const llm_models = @import("llm_models.zig");
@@ -66,7 +67,7 @@ const Status = struct {
     hotkeys_unavailable: bool,
 };
 
-pub const Events = service_events.Events;
+pub const Events = service_events.withResearch(research_ui.Progress, research_ui.VideoProgress);
 
 /// The typed emitter for `Events` (any thread).
 pub const events = App.events(Events);
@@ -147,19 +148,24 @@ pub fn builtinConfigForModel(arena: std.mem.Allocator, model: []const u8, diag: 
 
 pub const Commands = struct {
     pub const async_commands = .{
-        "get_selection",           "extract_image_text",        "process_ai_action",     "process_ai_custom",
-        "process_text",            "process_text_stream",       "fetch_models",          "captions_start",
-        "captions_download_model", "dictation_start",           "captions_list_devices", "dictation_list_devices",
-        "llm_models_status",       "llm_download_model",        "llm_delete_model",      "llm_unload",
-        "menu_dismissed",          "update_check",              "update_install",        "whisper_models_status",
-        "whisper_download_model",  "whisper_delete_model",      "summarize_link",        "summary_state",
-        "export_summary",          "system_ai_status",          "system_ai_download",    "tts_speak",
-        "tts_state",               "tts_catalog",               "tts_download",          "tts_delete",
-        "tts_warm_up",             "paste_result",              "meetings_list",         "meetings_get",
-        "meetings_update",         "meetings_delete",           "meetings_reprocess",    "meetings_export",
-        "meetings_open_folder",    "meetings_release_audio",    "meetings_folder",       "meetings_voices",
-        "meetings_remember_voice", "meetings_forget_voice",     "meetings_ask",          "meetings_start_recording",
-        "meetings_stop_recording", "meetings_recording_status", "meetings_save_notes",   "meetings_chat_status",
+        "get_selection",             "extract_image_text",        "process_ai_action",      "process_ai_custom",
+        "process_text",              "process_text_stream",       "fetch_models",           "captions_start",
+        "captions_download_model",   "dictation_start",           "captions_list_devices",  "dictation_list_devices",
+        "llm_models_status",         "llm_download_model",        "llm_delete_model",       "llm_unload",
+        "menu_dismissed",            "update_check",              "update_install",         "whisper_models_status",
+        "whisper_download_model",    "whisper_delete_model",      "summarize_link",         "summary_state",
+        "export_summary",            "system_ai_status",          "system_ai_download",     "tts_speak",
+        "tts_state",                 "tts_catalog",               "tts_download",           "tts_delete",
+        "tts_warm_up",               "paste_result",              "meetings_list",          "meetings_get",
+        "meetings_update",           "meetings_delete",           "meetings_reprocess",     "meetings_export",
+        "meetings_open_folder",      "meetings_release_audio",    "meetings_folder",        "meetings_voices",
+        "meetings_remember_voice",   "meetings_forget_voice",     "meetings_ask",           "meetings_start_recording",
+        "meetings_stop_recording",   "meetings_recording_status", "meetings_save_notes",    "meetings_chat_status",
+        "research_list_collections", "research_list_sources",     "research_search",        "research_read_evidence",
+        "research_image_data",       "research_describe_missing", "research_add_url",       "research_add_file",
+        "research_grant",            "research_revoke",           "research_models_status", "research_set_vision_profile",
+        "research_test_vision",      "research_set_keep_media",   "research_mcp_command",   "research_embedding_status",
+        "research_embed_pending",    "research_add_video",        "research_video_helpers",
     };
 
     pub fn get_settings(arena: std.mem.Allocator) !Settings {
@@ -377,6 +383,29 @@ pub const Commands = struct {
     pub const dictation_set_language = dictation.Commands.dictation_set_language;
     pub const dictation_set_proofread = dictation.Commands.dictation_set_proofread;
     pub const captions_set_meeting = captions.Commands.captions_set_meeting;
+    pub const research_list_collections = research_ui.Commands.research_list_collections;
+    pub const research_list_sources = research_ui.Commands.research_list_sources;
+    pub const research_search = research_ui.Commands.research_search;
+    pub const research_models_status = research_ui.Commands.research_models_status;
+    pub const research_set_vision_profile = research_ui.Commands.research_set_vision_profile;
+    pub const research_test_vision = research_ui.Commands.research_test_vision;
+    pub const research_set_keep_media = research_ui.Commands.research_set_keep_media;
+    pub const research_embedding_status = research_ui.Commands.research_embedding_status;
+    pub const research_embed_pending = research_ui.Commands.research_embed_pending;
+    pub const research_stop_index = research_ui.Commands.research_stop_index;
+    pub const research_read_evidence = research_ui.Commands.research_read_evidence;
+    pub const research_image_data = research_ui.Commands.research_image_data;
+    pub const research_describe_missing = research_ui.Commands.research_describe_missing;
+    pub const research_add_url = research_ui.Commands.research_add_url;
+    pub const research_add_file = research_ui.Commands.research_add_file;
+    pub const research_add_video = research_ui.Commands.research_add_video;
+    pub const research_cancel_video = research_ui.Commands.research_cancel_video;
+    pub const research_video_active = research_ui.Commands.research_video_active;
+    pub const research_frame_file = research_ui.Commands.research_frame_file;
+    pub const research_video_helpers = research_ui.Commands.research_video_helpers;
+    pub const research_grant = research_ui.Commands.research_grant;
+    pub const research_revoke = research_ui.Commands.research_revoke;
+    pub const research_mcp_command = research_ui.Commands.research_mcp_command;
 
     pub const open_meetings = meetings.Commands.open_meetings;
     pub const meetings_recording_status = captions.Commands.meetings_recording_status;
@@ -505,18 +534,18 @@ pub fn refreshTrayIcon() void {
     }.run);
 }
 
-const Shortcut = enum { trigger, dictate, captions, settings, playground, summary, meetings, quit };
+const Shortcut = enum { trigger, dictate, captions, settings, playground, summary, meetings, research, quit };
 
 const tray_shortcuts = std.StaticStringMap(Shortcut).initComptime(.{
     .{ "show", .trigger },      .{ "dictate", .dictate },       .{ "captions", .captions },
     .{ "settings", .settings }, .{ "playground", .playground }, .{ "summary", .summary },
-    .{ "meetings", .meetings }, .{ "quit", .quit },
+    .{ "meetings", .meetings }, .{ "research", .research },     .{ "quit", .quit },
 });
 
 const launch_shortcuts = std.StaticStringMap(Shortcut).initComptime(.{
     .{ "--trigger", .trigger },   .{ "--voice-input", .dictate },   .{ "--captions", .captions },
     .{ "--settings", .settings }, .{ "--playground", .playground }, .{ "--summary", .summary },
-    .{ "--meetings", .meetings },
+    .{ "--meetings", .meetings }, .{ "--research", .research },
 });
 
 fn runShortcut(shortcut: Shortcut, from_tray: bool) void {
@@ -525,7 +554,7 @@ fn runShortcut(shortcut: Shortcut, from_tray: bool) void {
         .dictate => dictation.toggle(),
         .captions => if (from_tray) captions.open() else captions.toggle(),
         .quit => App.quit(0),
-        .settings, .playground, .summary, .meetings => showWindow(@tagName(shortcut), false),
+        .settings, .playground, .summary, .meetings, .research => showWindow(@tagName(shortcut), false),
     }
 }
 
@@ -554,6 +583,7 @@ fn setup() !void {
         .{ .label = "settings", .title = "GhostPen Settings", .url = "index.html#/settings", .width = 540, .height = 680, .visible = false, .hide_on_close = true },
         .{ .label = "playground", .title = "GhostPen Playground", .url = "index.html#/playground", .width = 640, .height = 620, .visible = false, .hide_on_close = true },
         .{ .label = "meetings", .title = "GhostPen Meetings", .url = "index.html#/meetings", .width = 1040, .height = 760, .visible = false, .hide_on_close = true },
+        .{ .label = "research", .title = "GhostPen Research", .url = "index.html#/research", .width = 1100, .height = 760, .visible = false, .hide_on_close = true },
         .{ .label = "summary", .title = "GhostPen Summary", .url = "index.html#/summary", .width = 780, .height = 850, .visible = false, .hide_on_close = true },
         // Dictation needs the keyboard immediately for Enter/Esc. On Wayland,
         // a non-focusing layer surface only accepts keys after pointer entry.
@@ -611,7 +641,7 @@ fn hasArg(args: []const []const u8, flag: []const u8) bool {
 
 /// A flag that opens a page or an overlay (handleArgs shows it).
 fn hasPageArg(args: []const []const u8) bool {
-    for ([_][]const u8{ "--trigger", "--settings", "--playground", "--summary", "--meetings", "--captions", "--voice-input" }) |f|
+    for ([_][]const u8{ "--trigger", "--settings", "--playground", "--summary", "--meetings", "--research", "--captions", "--voice-input" }) |f|
         if (hasArg(args, f)) return true;
     return false;
 }
@@ -635,6 +665,7 @@ fn setUpTray() void {
             .{ .item = .{ .id = "dictate", .label = "Dictation" } },
             .{ .item = .{ .id = "captions", .label = "Captions" } },
             .{ .item = .{ .id = "meetings", .label = "Meetings" } },
+            .{ .item = .{ .id = "research", .label = "Research" } },
             .{ .item = .{ .id = "summary", .label = "Summarize a link" } },
             .{ .item = .{ .id = "playground", .label = "Playground" } },
             .{ .item = .{ .id = "settings", .label = "Settings" } },
@@ -702,7 +733,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// The commands that run before any of the app is set up: the helper
-/// programs GhostPen starts itself, and `logs`. Null when
+/// programs GhostPen starts itself, `logs` and `research`. Null when
 /// `args` is none of them.
 fn runHelper(init: std.process.Init, args: []const [:0]const u8) !?u8 {
     if (args.len < 2) return null;
@@ -715,6 +746,20 @@ fn runHelper(init: std.process.Init, args: []const [:0]const u8) !?u8 {
     }
     if (std.mem.eql(u8, command, "logs"))
         return try @import("logs.zig").run(init, args[2..], app.build.id);
+    // `ghostpen research …` (src/research_cli.zig): the evidence store and
+    // its read-only MCP server. No GUI.
+    if (std.mem.eql(u8, command, "research")) {
+        const uses_models = args.len > 2 and (std.mem.eql(u8, args[2], "add") or
+            std.mem.eql(u8, args[2], "describe") or std.mem.eql(u8, args[2], "add-video"));
+        if (uses_models) {
+            if (!std.mem.eql(u8, args[2], "add-video")) shared.load(io, gpa);
+            self_exe = std.process.executablePathAlloc(io, init.arena.allocator()) catch null;
+            child_guard.configure(io, init.arena.allocator(), self_exe);
+            @import("models.zig").helper_exe = self_exe;
+            ai.local_resolver = &resolveLocal;
+        }
+        return @import("research_cli.zig").run(init, gpa, @import("ghostpen_build").version, args[2..], research_ui.cli_host);
+    }
     // The built-in model runner (started by local_llm.zig): no GUI.
     if (std.mem.eql(u8, command, "--llm-helper"))
         return @import("llm_helper.zig").main(io, gpa, args[2..]);
@@ -742,6 +787,9 @@ fn runDesktop(init: std.process.Init, args: []const []const u8) !u8 {
     // Logoff, shutdown or quit: the process can be killed before `oriel.main`
     // returns, so the deferred cleanup above runs on `terminating` too.
     try oriel.lifecycle.subscribe(onLifecycle);
+    // What a video import of an earlier run left behind (a crash, a kill).
+    research_ui.videoStartup();
+    defer research_ui.videoShutdown();
     // The settings now: the interface mode picks the main window.
     shared.load(io, gpa);
     {
@@ -772,4 +820,7 @@ fn runApp(init: std.process.Init, comptime window: App.WindowOptions) !u8 {
 fn onLifecycle(event: oriel.lifecycle.Event) void {
     if (event != .terminating) return;
     @import("model_server.zig").removeDiscovery(io, environ_map);
+    // A video import ends with the app: its download is killed and its
+    // job folder deleted before the process goes.
+    research_ui.videoShutdown();
 }

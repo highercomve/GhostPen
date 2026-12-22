@@ -755,3 +755,136 @@ export const meetingsVoices = () => invoke<KnownVoice[]>("meetings_voices");
 /** Remember a speaker's voice under their name: later meetings label them by it. */
 export const meetingsRememberVoice = (id: string, speaker: string) => invoke<Meeting>("meetings_remember_voice", { id, speaker });
 export const meetingsForgetVoice = (name: string) => invoke<void>("meetings_forget_voice", { name });
+
+// ---- Research library ----------------------------------------------------
+
+export type ResearchKind = "heading" | "paragraph" | "list" | "code" | "image" | "transcript" | "frame" | "subtitle";
+export type ResearchProvenance = "original" | "generated" | "automated";
+
+interface ResearchMedia {
+  kind: ResearchKind;
+  provenance: ResearchProvenance;
+  start_ms: number | null;
+  end_ms: number | null;
+  speaker: string;
+  media: string;
+  alt: string;
+}
+export interface ResearchCollection {
+  id: number;
+  name: string;
+  granted: boolean;
+  sources: number;
+}
+export interface ResearchSource {
+  source: {
+    source_id: number;
+    title: string;
+    final_url: string;
+    revision_id: number;
+    captured_at: number;
+    evidence_count: number;
+  };
+  first_evidence_id: number;
+  video: boolean;
+}
+interface ResearchCitation extends ResearchMedia {
+  source_id: number;
+  source_title: string;
+  final_url: string;
+  revision_id: number;
+  evidence_id: number;
+  heading: string;
+  anchor: string;
+}
+export interface ResearchHit extends ResearchMedia {
+  citation: ResearchCitation;
+  ordinal: number;
+  snippet: string;
+}
+export interface ResearchBlock extends ResearchMedia {
+  evidence_id: number;
+  ordinal: number;
+  text: string;
+}
+export interface ResearchEvidence extends ResearchMedia {
+  citation: ResearchCitation;
+  ordinal: number;
+  text: string;
+  captured_at: number;
+  current: boolean;
+  before: ResearchBlock[];
+  after: ResearchBlock[];
+}
+export interface ResearchPublished {
+  title: string;
+  first_evidence_id: number;
+  source_id: number;
+  evidence_count: number;
+  new_revision: boolean;
+  skipped_images?: { figure: number; reason: string }[];
+}
+export interface ResearchClient {
+  command_line: string;
+  executable: string;
+  args: string[];
+  database_override: string | null;
+}
+export type ResearchSearchMode = "auto" | "keyword" | "hybrid";
+export interface ResearchSearchResult {
+  hits: ResearchHit[];
+  search_mode: Exclude<ResearchSearchMode, "auto">;
+  fallback: string | null;
+}
+export interface ResearchModelsStatus {
+  vision_profiles: { id: string; name: string; model: string; service: string; remote: boolean }[];
+  vision_profile: string;
+  keep_media: boolean;
+  embedding_model: string;
+}
+export const researchModelsStatus = () => invoke<ResearchModelsStatus>("research_models_status");
+export const researchSetVisionProfile = (profile_id: string) =>
+  invoke<void>("research_set_vision_profile", { profile_id });
+export const researchTestVision = (profile_id: string) =>
+  invoke<string>("research_test_vision", { profile_id });
+export const researchSetKeepMedia = (keep: boolean) =>
+  invoke<void>("research_set_keep_media", { keep });
+export interface ResearchEmbeddingStatus {
+  service: "ready" | "not_downloaded" | "service_not_running" | "unavailable";
+  embedded: number;
+  pending: number;
+  reason: string | null;
+}
+export interface ResearchProgress {
+  job_id: string;
+  stage: "reading" | "describing_images" | "saving" | "embedding" | "ready" | "keyword_only";
+  reason: string | null;
+  published: ResearchPublished | null;
+  image_index: number | null;
+  image_total: number | null;
+}
+export const researchListCollections = () => invoke<ResearchCollection[]>("research_list_collections");
+export const researchListSources = (collection_id: number | null = null) =>
+  invoke<ResearchSource[]>("research_list_sources", { collection_id });
+export const researchSearch = (query: string, collection_id: number | null, kinds: ResearchKind[] | null, mode: ResearchSearchMode, provenance: ResearchProvenance | null = null) =>
+  invoke<ResearchSearchResult>("research_search", { query, collection_id, kinds, mode, provenance });
+export const researchEmbeddingStatus = (collection_id: number | null) =>
+  invoke<ResearchEmbeddingStatus>("research_embedding_status", { collection_id });
+export const researchStopIndex = (job_id: string) => invoke<boolean>("research_stop_index", { job_id });
+export const researchEmbedPending = (job_id: string, collection_id: number | null = null) =>
+  invoke<void>("research_embed_pending", { job_id, collection_id });
+/** One block and its neighbours; with `whole_source`, every block of its revision around it. */
+export const researchReadEvidence = (evidence_id: number, context = 2, whole_source = false) =>
+  invoke<ResearchEvidence | null>("research_read_evidence", { evidence_id, context, whole_source });
+export const researchImageData = (evidence_id: number) =>
+  invoke<string | null>("research_image_data", { evidence_id });
+export const researchDescribeMissing = (source_id?: number) =>
+  invoke<{ described: number; skipped: number; first_evidence_id: number | null; skipped_images: ResearchPublished["skipped_images"] | null }>("research_describe_missing", { source_id });
+export const researchAddUrl = (url: string, collection: string, job_id: string) =>
+  invoke<ResearchPublished>("research_add_url", { url, collection, job_id });
+export const researchAddFile = (collection: string, job_id: string) =>
+  invoke<ResearchPublished | null>("research_add_file", { collection, job_id });
+export const researchGrant = (collection: string) => invoke<void>("research_grant", { collection });
+export const researchRevoke = (collection: string) => invoke<void>("research_revoke", { collection });
+export const researchMcpCommand = (collection: string) =>
+  invoke<ResearchClient>("research_mcp_command", { collection });
