@@ -92,6 +92,21 @@ ghostpen-cli translate --lang French --stream "Good morning"
 ghostpen-cli profiles
 ```
 
+Transcribe a local audio or video file with GhostPen's Whisper helper:
+
+```sh
+ghostpen-cli transcribe --lang en recording.mp4 > transcript.json
+```
+
+The JSON contains `text`, `language`, and a `words` array. Each word has
+`text`, `start`, and `end`, with times in seconds from the start of the audio.
+The command reads the first audio stream, supports up to three hours per file,
+and requires `ffmpeg` on `PATH`. It uses the installed `large-v3-turbo-q5_0`
+model by default. Use `--model ID` for another installed Whisper model,
+omit `--lang` to detect the language, or pass `--cpu` to disable GPU acceleration.
+The packaged CLI uses the `ghostpen` executable beside it. Set
+`GHOSTPEN_EXECUTABLE` to its path when running a CLI built separately.
+
 ## Link summaries
 
 Select a webpage link and choose **Summarize link** in GhostPen, or paste the

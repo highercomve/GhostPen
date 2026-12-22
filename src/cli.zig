@@ -5,6 +5,7 @@
 //!                  [--profile ID] [--model M] [--stream] [-v] [TEXT...]
 //!     ghostpen-cli prompt <instruction> [options] [TEXT...]
 //!     ghostpen-cli profiles
+//!     ghostpen-cli transcribe [OPTIONS] <file>
 //!
 //! TEXT defaults to stdin. Settings: $GHOSTPEN_SETTINGS, else the app's
 //! settings.json (the store file of the GUI app).
@@ -24,9 +25,11 @@ const usage =
     \\       ghostpen-cli prompt <instruction> [OPTIONS] [TEXT...]
     \\       ghostpen-cli profiles
     \\       ghostpen-cli models
+    \\       ghostpen-cli transcribe [OPTIONS] <file>
     \\
     \\Actions: proofread, professional, casual, concise, expand, translate,
     \\         or the id of a custom action from the settings.
+    \\Transcribe a local audio/video file to JSON (see `transcribe --help`).
     \\
     \\Options:
     \\  --lang <language>     Target language for translate (default: Spanish)
@@ -151,6 +154,10 @@ pub fn main(init: std.process.Init) !u8 {
     var err = std.Io.File.stderr().writerStreaming(io, &err_buf);
     defer out.interface.flush() catch {};
     defer err.interface.flush() catch {};
+
+    if (args.len > 1 and std.mem.eql(u8, args[1], "transcribe")) {
+        return @import("cli_transcribe.zig").run(init, guard.exe.?, args[2..], &out.interface, &err.interface);
+    }
 
     const parsed = switch (try parseArgs(arena, args, &out.interface, &err.interface)) {
         .options => |options| options,
