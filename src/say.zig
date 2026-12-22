@@ -12,6 +12,7 @@
 //! makes it too (POST /v1/audio/speech, the OpenAI speech API); without one,
 //! or with `--local`, this process synthesizes it.
 const std = @import("std");
+const http_timeout = @import("http_timeout.zig");
 const tts = @import("tts.zig");
 const wav = @import("wav.zig");
 const discovery = @import("model_discovery.zig");
@@ -175,15 +176,14 @@ fn postToApp(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: 
     var answer: std.Io.Writer.Allocating = .init(arena);
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
-    const res = client.fetch(.{
-        .location = .{ .url = url },
+    const status = http_timeout.fetch(&client, .{
+        .url = url,
         .method = .POST,
         .payload = payload,
-        .keep_alive = false,
         .headers = .{ .content_type = .{ .override = "application/json" } },
-        .response_writer = &answer.writer,
+        .sink = &answer.writer,
     }) catch return null; // not running (a stale discovery file), or gone
-    return .{ .status = res.status, .body = answer.written() };
+    return .{ .status = status, .body = answer.written() };
 }
 
 /// Ask the running GhostPen (its model service, found through the discovery

@@ -221,22 +221,16 @@ fn exchange(
         fn run(i: std.Io, alloc: std.mem.Allocator, m: std.http.Method, u: []const u8, a: ?[]const u8, b: ?[]const u8, w: *std.Io.Writer) anyerror!std.http.Status {
             var client: std.http.Client = .{ .allocator = alloc, .io = i };
             defer client.deinit();
-            const res = try client.fetch(.{
-                .location = .{ .url = u },
+            return http_timeout.fetch(&client, .{
+                .url = u,
                 .method = m,
                 .payload = b,
-                .keep_alive = false,
                 .headers = .{
-                    .accept_encoding = .{ .override = "identity" },
                     .content_type = if (b != null) .{ .override = "application/json" } else .default,
                     .authorization = if (a) |v| .{ .override = v } else .default,
                 },
-                .response_writer = w,
+                .sink = w,
             });
-            // fetch never flushes the writer: a body shorter than its buffer
-            // (a short non-streamed answer) would never reach the sink.
-            try w.flush();
-            return res.status;
         }
     };
     const Outcome = union(enum) { done: anyerror!std.http.Status, timeout: bool };
