@@ -76,12 +76,12 @@ if [[ " ${args[*]} " == *" -Dcuda "* ]] && [ -n "$cuda_cache" ]; then
 fi
 
 # Stop the running copy (the AppImage runtime and the app inside it).
-if systemctl --user is-active --quiet ghostpen-app 2>/dev/null; then
+if systemctl --user is-active --quiet 'ghostpen-app*' 2>/dev/null; then
   echo "Stopping the running GhostPen"
   inner='^/tmp/\.mount_[^/]*/usr/bin/ghostpen'
   pkill -f "$inner" || true
   for _ in $(seq 50); do pgrep -f "$inner" >/dev/null || break; sleep 0.1; done
-  systemctl --user stop ghostpen-app 2>/dev/null || true
+  systemctl --user stop 'ghostpen-app*' 2>/dev/null || true
 fi
 if pgrep -x ghostpen >/dev/null; then
   echo "Stopping the running GhostPen"
@@ -112,11 +112,23 @@ if [ -z "${NO_RESTART:-}" ]; then
   # caller's cgroup, so stopping that (a terminal's or an agent's session
   # scope) took GhostPen down with it.
   if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
-    systemctl --user reset-failed ghostpen-app 2>/dev/null || true
-    systemd-run --user --quiet --unit=ghostpen-app --collect -p KillMode=process \
+    systemctl --user reset-failed 'ghostpen-app*' 2>/dev/null || true
+    # KillMode=process leaves what GhostPen launched (a browser, say) running
+    # in the old unit, and systemd keeps that unit's name until they end. Give
+    # it a moment to unload, else start under a name of our own.
+    unit=ghostpen-app
+    for _ in $(seq 20); do
+      [ "$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null)" = loaded ] || break
+      sleep 0.1
+    done
+    if [ "$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null)" = loaded ]; then
+      unit="ghostpen-app-$$"
+      echo "Something the last GhostPen started is still running; using the unit $unit"
+    fi
+    systemd-run --user --quiet --unit="$unit" --collect -p KillMode=process \
       -p StandardOutput=append:"$log" -p StandardError=append:"$log" ~/.local/bin/ghostpen "$@"
     sleep 2
-    if ! systemctl --user is-active --quiet ghostpen-app; then
+    if ! systemctl --user is-active --quiet "$unit"; then
       echo "error: GhostPen exited during startup (log: $log)" >&2
       tail -n 20 "$log" >&2
       exit 1
