@@ -51,10 +51,7 @@ var out_writer: std.Io.File.Writer = undefined;
 
 /// One JSON line on stdout.
 fn send(value: anytype) void {
-    const w = &out_writer.interface;
-    std.json.Stringify.value(value, .{}, w) catch return;
-    w.writeByte('\n') catch return;
-    w.flush() catch return;
+    @import("writer_drain.zig").writeJsonLine(&out_writer.interface, value);
 }
 
 fn sendError(id: u64, message: []const u8) void {
@@ -92,6 +89,10 @@ pub fn main(process_io: std.Io, gpa: std.mem.Allocator, args: []const []const u8
     const gpus: usize = if (cpu) 0 else oriel.ggml_gpu.load(io);
     send(.{ .ready = true, .gpu = if (gpus > 0) (oriel.ggml_gpu.gpuName() orelse "GPU") else null });
 
+    return serve(gpa);
+}
+
+fn serve(gpa: std.mem.Allocator) u8 {
     var in_buf: [max_line_bytes]u8 = undefined;
     var in_reader = std.Io.File.stdin().readerStreaming(io, &in_buf);
     const in = &in_reader.interface;
@@ -121,41 +122,46 @@ pub fn main(process_io: std.Io, gpa: std.mem.Allocator, args: []const []const u8
             return 1; // a transcribe's samples may follow: the stream is lost
         };
 
-        if (std.mem.eql(u8, req.cmd, "load")) {
-            _ = ensureModel(gpa, &loaded, req.model) catch |err| {
-                sendError(req.id, modelError(err));
-                continue;
-            };
-            send(.{ .id = req.id, .loaded = true });
-        } else if (std.mem.eql(u8, req.cmd, "unload")) {
-            if (loaded) |l| {
-                l.ctx.deinit();
-                gpa.free(l.path);
-                loaded = null;
-            }
-            send(.{ .id = req.id, .unloaded = true });
-        } else if (std.mem.eql(u8, req.cmd, "transcribe")) {
-            if (req.samples > max_samples) {
-                sendError(req.id, "audio too long");
-                return 1; // the samples can't be skipped without reading them all
-            }
-            const samples = arena.alloc(f32, @intCast(req.samples)) catch {
-                sendError(req.id, "out of memory");
-                return 1;
-            };
-            in.readSliceAll(std.mem.sliceAsBytes(samples)) catch return 0;
-            const ctx = ensureModelFor(gpa, &loaded, req.model, req.words) catch |err| {
-                sendError(req.id, modelError(err));
-                continue;
-            };
-            transcribe(arena, ctx, req, samples) catch |err| sendError(req.id, switch (err) {
-                error.OutOfMemory => "out of memory",
-                else => "transcription failed",
-            });
-        } else {
-            sendError(req.id, "unknown command");
-        }
+        if (dispatch(arena, gpa, in, &loaded, req)) |status| return status;
     }
+}
+
+fn dispatch(arena: std.mem.Allocator, gpa: std.mem.Allocator, in: *std.Io.Reader, loaded: *?Loaded, req: Request) ?u8 {
+    if (std.mem.eql(u8, req.cmd, "load")) {
+        _ = ensureModel(gpa, loaded, req.model) catch |err| {
+            sendError(req.id, modelError(err));
+            return null;
+        };
+        send(.{ .id = req.id, .loaded = true });
+    } else if (std.mem.eql(u8, req.cmd, "unload")) {
+        if (loaded.*) |l| {
+            l.ctx.deinit();
+            gpa.free(l.path);
+            loaded.* = null;
+        }
+        send(.{ .id = req.id, .unloaded = true });
+    } else if (std.mem.eql(u8, req.cmd, "transcribe")) {
+        if (req.samples > max_samples) {
+            sendError(req.id, "audio too long");
+            return 1; // the samples can't be skipped without reading them all
+        }
+        const samples = arena.alloc(f32, @intCast(req.samples)) catch {
+            sendError(req.id, "out of memory");
+            return 1;
+        };
+        in.readSliceAll(std.mem.sliceAsBytes(samples)) catch return 0;
+        const ctx = ensureModelFor(gpa, loaded, req.model, req.words) catch |err| {
+            sendError(req.id, modelError(err));
+            return null;
+        };
+        transcribe(arena, ctx, req, samples) catch |err| sendError(req.id, switch (err) {
+            error.OutOfMemory => "out of memory",
+            else => "transcription failed",
+        });
+    } else {
+        sendError(req.id, "unknown command");
+    }
+    return null;
 }
 
 fn modelError(err: anyerror) []const u8 {

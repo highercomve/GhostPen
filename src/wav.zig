@@ -183,9 +183,14 @@ pub fn repair(io: std.Io, path: []const u8) !void {
     try file.writePositionalAll(io, &h, 0);
 }
 
-/// Read one channel (0 = left/mono) of frames `[from, from + count)` as
-/// floats. Caller frees.
-pub fn readChannel(io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, i: Info, channel: u16, from: u64, count: u64) ![]f32 {
+/// Frames `[from, from + count)` of one channel (0 = left/mono).
+pub const Span = struct { channel: u16 = 0, from: u64 = 0, count: u64 };
+
+/// Read `span` as floats. Caller frees.
+pub fn readChannel(io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, i: Info, span: Span) ![]f32 {
+    const channel = span.channel;
+    const from = span.from;
+    const count = span.count;
     if (i.channels == 0 or channel >= i.channels) return error.BadChannel;
     const block: usize = @as(usize, i.channels) * 2;
     var buf: [64 * 1024]u8 = undefined;
@@ -277,7 +282,7 @@ test "Writer streams a track; info, readChannel and mergeStereo read it back" {
     const f = try std.Io.Dir.cwd().openFile(io, a, .{});
     const i = try info(io, f);
     try std.testing.expectEqual(@as(u64, 15000), i.frames());
-    const back = try readChannel(io, gpa, f, i, 0, 9998, 4);
+    const back = try readChannel(io, gpa, f, i, .{ .channel = 0, .from = 9998, .count = 4 });
     f.close(io);
     defer gpa.free(back);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), back[0], 0.001);
@@ -290,7 +295,7 @@ test "Writer streams a track; info, readChannel and mergeStereo read it back" {
     const mi = try info(io, mf);
     try std.testing.expectEqual(@as(u16, 2), mi.channels);
     try std.testing.expectEqual(@as(u64, 15000), mi.frames());
-    const right = try readChannel(io, gpa, mf, mi, 1, 99, 2);
+    const right = try readChannel(io, gpa, mf, mi, .{ .channel = 1, .from = 99, .count = 2 });
     defer gpa.free(right);
     try std.testing.expectApproxEqAbs(@as(f32, -0.5), right[0], 0.001);
     try std.testing.expectEqual(@as(f32, 0), right[1]);
@@ -353,11 +358,11 @@ test "readChannel rejects invalid channels and oversized frames" {
     const f = try tmp.dir.openFile(io, "mono.wav", .{});
     defer f.close(io);
     var i = try info(io, f);
-    try std.testing.expectError(error.BadChannel, readChannel(io, std.testing.allocator, f, i, 1, 0, 1));
+    try std.testing.expectError(error.BadChannel, readChannel(io, std.testing.allocator, f, i, .{ .channel = 1, .from = 0, .count = 1 }));
     i.channels = 0;
-    try std.testing.expectError(error.BadChannel, readChannel(io, std.testing.allocator, f, i, 0, 0, 1));
+    try std.testing.expectError(error.BadChannel, readChannel(io, std.testing.allocator, f, i, .{ .channel = 0, .from = 0, .count = 1 }));
     i.channels = 32769;
-    try std.testing.expectError(error.UnsupportedFormat, readChannel(io, std.testing.allocator, f, i, 0, 0, 1));
+    try std.testing.expectError(error.UnsupportedFormat, readChannel(io, std.testing.allocator, f, i, .{ .channel = 0, .from = 0, .count = 1 }));
 }
 
 test "encodeMono is a WAV that info and readChannel read back; encodePcm16 is its data" {
@@ -380,7 +385,7 @@ test "encodeMono is a WAV that info and readChannel read back; encodePcm16 is it
     try std.testing.expectEqual(@as(u16, 1), i.channels);
     try std.testing.expectEqual(@as(u32, 24000), i.rate);
     try std.testing.expectEqual(@as(u64, samples.len), i.frames());
-    const back = try readChannel(io, gpa, f, i, 0, 0, samples.len);
+    const back = try readChannel(io, gpa, f, i, .{ .channel = 0, .from = 0, .count = samples.len });
     defer gpa.free(back);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), back[1], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), back[4], 0.001);

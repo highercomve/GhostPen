@@ -11,12 +11,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const oriel = @import("oriel");
-const main = @import("main.zig");
+const services = @import("app_services.zig");
 const models = @import("models.zig");
-const captions = @import("captions.zig");
+const devices = @import("audio_devices.zig");
 
 const App = oriel.App;
-const events = main.events;
+const events = @import("app_events.zig").events;
 const audio = oriel.audio_capture;
 const log = std.log.scoped(.dictation);
 const gpa = std.heap.smp_allocator;
@@ -54,22 +54,22 @@ pub fn init() void {
 pub fn settingsChanged() void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const s = main.shared.get(main.io, arena.allocator()) catch return;
+    const s = services.context.?.shared.get(services.io(), arena.allocator()) catch return;
     proofread_live.store(s.dictation.proofread, .release);
     setLanguage(s.dictation.language);
 }
 
 fn setLanguage(lang: []const u8) void {
-    language_mutex.lockUncancelable(main.io);
-    defer language_mutex.unlock(main.io);
+    language_mutex.lockUncancelable(services.io());
+    defer language_mutex.unlock(services.io());
     const l = if (lang.len == 0 or lang.len > language_buf.len) "auto" else lang;
     @memcpy(language_buf[0..l.len], l);
     language_len = l.len;
 }
 
 fn language(buf: []u8) []const u8 {
-    language_mutex.lockUncancelable(main.io);
-    defer language_mutex.unlock(main.io);
+    language_mutex.lockUncancelable(services.io());
+    defer language_mutex.unlock(services.io());
     @memcpy(buf[0..language_len], language_buf[0..language_len]);
     return buf[0..language_len];
 }
@@ -88,6 +88,7 @@ const Session = struct {
     refs: std.atomic.Value(u32),
     /// Capture on; cleared by stop/cancel, or when the microphone fails.
     listening: std.atomic.Value(bool) = .init(true),
+    live_cancel: std.atomic.Value(bool) = .init(false),
     /// Cancelled (Esc, or a newer session): the worker goes silent.
     aborted: std.atomic.Value(bool) = .init(false),
     /// Stop means finalize (transcribe → proofread → copy); false = cancel.
@@ -129,23 +130,23 @@ const Session = struct {
 
     /// The newest `max` samples (all of them when fewer). Caller frees.
     fn snapshotTail(s: *Session, max: usize) ![]f32 {
-        s.buf_mutex.lockUncancelable(main.io);
-        defer s.buf_mutex.unlock(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
+        defer s.buf_mutex.unlock(services.io());
         const items = s.samples.items;
         return gpa.dupe(f32, items[items.len -| max..]);
     }
 
     fn len(s: *Session) usize {
-        s.buf_mutex.lockUncancelable(main.io);
-        defer s.buf_mutex.unlock(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
+        defer s.buf_mutex.unlock(services.io());
         return s.samples.items.len;
     }
 
     /// Stops listening (the worker then finalizes) at the length cap or
     /// when the buffer can't grow.
     fn append(s: *Session, part: []const f32) void {
-        s.buf_mutex.lockUncancelable(main.io);
-        defer s.buf_mutex.unlock(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
+        defer s.buf_mutex.unlock(services.io());
         if (!s.listening.load(.acquire)) return;
         const room = max_samples -| s.samples.items.len;
         s.samples.appendSlice(gpa, part[0..@min(part.len, room)]) catch {
@@ -165,7 +166,7 @@ const Session = struct {
     fn captureLoop(s: *Session) void {
         if (models.test_audio != null) {
             s.opened.store(1, .release);
-            return models.feedTestAudio(main.io, &s.listening, s, append);
+            return models.feedTestAudio(services.io(), &s.listening, s, append);
         }
         var stream = audio.Stream.open(s.source, "GhostPen dictation", rate) catch |err| {
             log.warn("open microphone: {s}", .{@errorName(err)});
@@ -191,12 +192,12 @@ const Session = struct {
     /// ~10 Hz level of the newest 100 ms, for the waveform.
     fn levelLoop(s: *Session) void {
         while (s.listening.load(.acquire)) {
-            main.io.sleep(.fromMilliseconds(100), .awake) catch return;
-            s.buf_mutex.lockUncancelable(main.io);
+            services.io().sleep(.fromMilliseconds(100), .awake) catch return;
+            s.buf_mutex.lockUncancelable(services.io());
             const items = s.samples.items;
             const tail = items[items.len -| (rate / 10)..];
             const lvl = models.level(tail);
-            s.buf_mutex.unlock(main.io);
+            s.buf_mutex.unlock(services.io());
             events.emit(.@"ghostpen://dictation-level", lvl);
         }
     }
@@ -208,14 +209,15 @@ const Session = struct {
         defer s.release();
         var last_len: usize = 0;
         while (s.listening.load(.acquire)) {
-            main.io.sleep(.fromMilliseconds(250), .awake) catch break;
+            services.io().sleep(.fromMilliseconds(250), .awake) catch break;
             const n = s.len();
             if (n < rate or n < last_len + rate) continue;
             last_len = n;
             const samples = s.snapshotTail(live_window) catch continue;
             defer gpa.free(samples);
             var lang_buf: [16]u8 = undefined;
-            const raw = models.transcribe(main.io, gpa, s.model, samples, language(&lang_buf), false) catch |err| {
+            const raw = models.transcribeUntil(services.io(), gpa, s.model, samples, .{ .language = language(&lang_buf), .translate = false, .cancel = &s.live_cancel }) catch |err| {
+                if (s.live_cancel.load(.acquire)) break;
                 log.warn("transcription: {s}", .{@errorName(err)});
                 continue;
             };
@@ -241,7 +243,7 @@ const Session = struct {
 
         update("", "transcribing");
         var lang_buf: [16]u8 = undefined;
-        const raw = models.transcribe(main.io, gpa, s.model, samples, language(&lang_buf), false) catch |err| {
+        const raw = models.transcribeUntil(services.io(), gpa, s.model, samples, .{ .language = language(&lang_buf), .translate = false, .cancel = &s.aborted }) catch |err| {
             if (!s.aborted.load(.acquire)) {
                 var buf: [128]u8 = undefined;
                 update(std.fmt.bufPrint(&buf, "Transcription failed: {s}", .{@errorName(err)}) catch "Transcription failed", "error");
@@ -266,7 +268,7 @@ const Session = struct {
 fn deliver(arena: std.mem.Allocator, transcript: []const u8, aborted: *const std.atomic.Value(bool)) void {
     const final = if (proofread_live.load(.acquire)) blk: {
         update(transcript, "proofreading");
-        break :blk main.proofread(arena, transcript) catch |err| fallback: {
+        break :blk services.context.?.proofread(arena, transcript) catch |err| fallback: {
             log.warn("proofread failed ({s}); using the transcript", .{@errorName(err)});
             break :fallback transcript;
         };
@@ -276,15 +278,15 @@ fn deliver(arena: std.mem.Allocator, transcript: []const u8, aborted: *const std
     // Shares the menu's busy guard so clipboard writes can't interleave:
     // waits a few seconds for a menu action, else keeps the text to copy.
     var waited: u32 = 0;
-    while (main.busy.swap(true, .acq_rel)) : (waited += 50) {
+    while (services.context.?.busy.swap(true, .acq_rel)) : (waited += 50) {
         if (aborted.load(.acquire)) return;
         if (waited >= busy_wait_ms) return updateKeep(final, "Another action is still running: nothing was copied.");
-        main.io.sleep(.fromMilliseconds(50), .awake) catch return updateKeep(final, "Nothing was copied.");
+        services.io().sleep(.fromMilliseconds(50), .awake) catch return updateKeep(final, "Nothing was copied.");
     }
-    defer main.busy.store(false, .release);
-    const settings = main.shared.get(main.io, arena) catch main.Settings{};
+    defer services.context.?.busy.store(false, .release);
+    const settings = services.context.?.shared.get(services.io(), arena) catch services.Settings{};
     if (settings.dictation.paste) {
-        const pasted = main.pasteFromWindow(main.windowFor("dictation"), final, settings) catch |err| {
+        const pasted = services.context.?.pasteFromWindow(services.context.?.windowFor("dictation"), final, settings) catch |err| {
             var buf: [128]u8 = undefined;
             return update(std.fmt.bufPrint(&buf, "Clipboard error: {s}", .{@errorName(err)}) catch "Clipboard error", "error");
         };
@@ -336,7 +338,7 @@ fn startSystem() !void {
         defer gpa.free(base);
         const dir = try std.fs.path.join(gpa, &.{ base, "dictation" });
         defer gpa.free(dir);
-        oriel.dictation.init(main.io, gpa, dir);
+        oriel.dictation.init(services.io(), gpa, dir);
         system_ready = true;
     }
     var lang_buf: [16]u8 = undefined;
@@ -365,8 +367,8 @@ fn finishSystem(finalize: bool) void {
 
 pub fn isRunning() bool {
     if (system_on.load(.acquire)) return true;
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     return if (current) |s| s.listening.load(.acquire) else false;
 }
 
@@ -378,21 +380,12 @@ fn start(arena: std.mem.Allocator) ![]const u8 {
     if (starting.swap(true, .acq_rel)) return oriel.ipc.fail("Dictation is already starting.", .{});
     defer starting.store(false, .release);
     const gen = cancel_gen.load(.acquire);
-    if (models.test_audio == null) try main.ensureMicrophone();
+    if (models.test_audio == null) try services.context.?.ensureMicrophone();
 
-    const s = try main.shared.get(main.io, arena);
-    if (wantsSystem(s.dictation.engine)) {
-        if (startSystem()) {
-            proofread_live.store(s.dictation.proofread, .release);
-            return arena.dupe(u8, "speech recognition");
-        } else |err| {
-            if (std.mem.eql(u8, s.dictation.engine, "system"))
-                return oriel.ipc.fail("This device's speech recognition isn't available ({s}). Pick Whisper in Settings → Speech.", .{@errorName(err)});
-            log.info("dictation: the system recognizer isn't available ({s}); whisper", .{@errorName(err)});
-        }
-    }
+    const s = try services.context.?.shared.get(services.io(), arena);
+    if (try trySystem(arena, s.dictation)) |device| return device;
     const model = s.captions.model;
-    if (!models.isDownloaded(main.io, gpa, model))
+    if (!models.isDownloaded(services.io(), gpa, model))
         return oriel.ipc.fail("Whisper model \"{s}\" isn't downloaded yet. Download it in Settings \u{2192} Captions.", .{model});
     const source = if (models.test_audio != null) null else pickMicrophone(s.dictation.device) catch |err| return switch (err) {
         error.DeviceNotFound => oriel.ipc.fail("Microphone \"{s}\" not found.", .{s.dictation.device}),
@@ -404,35 +397,21 @@ fn start(arena: std.mem.Allocator) ![]const u8 {
         return err;
     };
     defer sess.release(); // start()'s own reference
-    models.ensure(main.io, gpa, model) catch |err| return oriel.ipc.fail("Could not load the whisper model \"{s}\" ({s}).", .{ model, @errorName(err) });
+    models.ensure(services.io(), gpa, model) catch |err| return oriel.ipc.fail("Could not load the whisper model \"{s}\" ({s}).", .{ model, @errorName(err) });
     proofread_live.store(s.dictation.proofread, .release);
     setLanguage(s.dictation.language);
 
-    // Threads: capture and level (joined by the worker), then the worker.
-    sess.capture_thread = try std.Thread.spawn(.{}, Session.captureLoop, .{sess});
-    sess.level_thread = std.Thread.spawn(.{}, Session.levelLoop, .{sess}) catch |err| {
-        sess.listening.store(false, .release);
-        sess.capture_thread.?.join();
-        return err;
-    };
-    const worker = std.Thread.spawn(.{}, Session.workerLoop, .{sess.retain()}) catch |err| {
-        sess.listening.store(false, .release);
-        sess.capture_thread.?.join();
-        sess.level_thread.?.join();
-        sess.release(); // the worker's reference
-        return err;
-    };
-    worker.detach();
+    try startWorkers(sess);
 
     // Fail the start (like the Tauri app) when the microphone doesn't open.
     var waited: u32 = 0;
     while (sess.opened.load(.acquire) == 0 and waited < 3000) : (waited += 20) {
-        main.io.sleep(.fromMilliseconds(20), .awake) catch break;
+        services.io().sleep(.fromMilliseconds(20), .awake) catch break;
     }
     if (sess.opened.load(.acquire) == 2) return oriel.ipc.fail("Could not open the microphone.", .{});
 
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     if (cancel_gen.load(.acquire) != gen) {
         // Stopped before it was listening: the worker joins the threads and
         // goes silent; start()'s reference goes with the defer above.
@@ -455,6 +434,37 @@ fn start(arena: std.mem.Allocator) ![]const u8 {
     return device;
 }
 
+fn trySystem(arena: std.mem.Allocator, settings: @FieldType(services.Settings, "dictation")) !?[]const u8 {
+    if (!wantsSystem(settings.engine)) return null;
+    if (startSystem()) {
+        proofread_live.store(settings.proofread, .release);
+        return try arena.dupe(u8, "speech recognition");
+    } else |err| {
+        if (std.mem.eql(u8, settings.engine, "system"))
+            return oriel.ipc.fail("This device's speech recognition isn't available ({s}). Pick Whisper in Settings → Speech.", .{@errorName(err)});
+        log.info("dictation: the system recognizer isn't available ({s}); whisper", .{@errorName(err)});
+        return null;
+    }
+}
+
+fn startWorkers(sess: *Session) !void {
+    // Threads: capture and level (joined by the worker), then the worker.
+    sess.capture_thread = try std.Thread.spawn(.{}, Session.captureLoop, .{sess});
+    sess.level_thread = std.Thread.spawn(.{}, Session.levelLoop, .{sess}) catch |err| {
+        sess.listening.store(false, .release);
+        sess.capture_thread.?.join();
+        return err;
+    };
+    const worker = std.Thread.spawn(.{}, Session.workerLoop, .{sess.retain()}) catch |err| {
+        sess.listening.store(false, .release);
+        sess.capture_thread.?.join();
+        sess.level_thread.?.join();
+        sess.release(); // the worker's reference
+        return err;
+    };
+    worker.detach();
+}
+
 /// Stop listening: finalize (`finalize` true) or cancel. Cancel also
 /// silences a session that is still finalizing (Esc during "Polishing…").
 fn end(finalize: bool) void {
@@ -464,8 +474,8 @@ fn end(finalize: bool) void {
         t.detach();
         return;
     }
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     _ = cancel_gen.fetchAdd(1, .acq_rel);
     if (!finalize) if (latest) |s| {
         s.finalize.store(false, .release);
@@ -473,14 +483,15 @@ fn end(finalize: bool) void {
     };
     const s = current orelse return;
     current = null;
+    s.live_cancel.store(true, .release);
     s.listening.store(false, .release);
     s.release();
 }
 
 fn showOverlay() void {
     // Single-window mode without the floating panel: the app's Dictation page.
-    if (!std.mem.eql(u8, main.windowFor("dictation"), "dictation")) {
-        main.showWindow("dictation", false);
+    if (!std.mem.eql(u8, services.context.?.windowFor("dictation"), "dictation")) {
+        services.context.?.showWindow("dictation", false);
         return events.emit(.@"ghostpen://dictation-show", .{});
     }
     const w = App.ensureWindow("dictation") catch |err| return log.err("dictation window: {s}", .{@errorName(err)});
@@ -513,15 +524,15 @@ fn startFromToggle() void {
 const Status = struct { model_ready: bool, model: []const u8, proofread: bool, language: []const u8, listening: bool };
 
 pub const Commands = struct {
-    pub fn dictation_list_devices(arena: std.mem.Allocator) ![]const captions.Device {
-        return captions.listDevices(arena, false);
+    pub fn dictation_list_devices(arena: std.mem.Allocator) ![]const devices.Device {
+        return devices.listDevices(arena, false);
     }
 
     pub fn dictation_status(arena: std.mem.Allocator) !Status {
-        const s = try main.shared.get(main.io, arena);
+        const s = try services.context.?.shared.get(services.io(), arena);
         var lang_buf: [16]u8 = undefined;
         return .{
-            .model_ready = models.isDownloaded(main.io, gpa, s.captions.model),
+            .model_ready = models.isDownloaded(services.io(), gpa, s.captions.model),
             .model = s.captions.model,
             .proofread = proofread_live.load(.acquire),
             .language = try arena.dupe(u8, language(&lang_buf)),
@@ -557,21 +568,21 @@ pub const Commands = struct {
         setLanguage(args.language);
         const Edit = struct {
             lang: []const u8,
-            pub fn apply(self: @This(), s: *main.Settings) void {
+            pub fn apply(self: @This(), s: *services.Settings) void {
                 s.dictation.language = self.lang;
             }
         };
-        main.shared.update(main.io, gpa, Edit{ .lang = args.language }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
+        services.context.?.shared.update(services.io(), gpa, Edit{ .lang = args.language }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
     }
 
     pub fn dictation_set_proofread(_: std.mem.Allocator, args: struct { enabled: bool }) !void {
         proofread_live.store(args.enabled, .release);
         const Edit = struct {
             enabled: bool,
-            pub fn apply(self: @This(), s: *main.Settings) void {
+            pub fn apply(self: @This(), s: *services.Settings) void {
                 s.dictation.proofread = self.enabled;
             }
         };
-        main.shared.update(main.io, gpa, Edit{ .enabled = args.enabled }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
+        services.context.?.shared.update(services.io(), gpa, Edit{ .enabled = args.enabled }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
     }
 };

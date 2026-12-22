@@ -47,11 +47,103 @@ const usage =
     \\
 ;
 
+const Args = struct {
+    action: ?[]const u8 = null,
+    instruction: ?[]const u8 = null,
+    lang: []const u8 = "Spanish",
+    level: ai.Level = .balanced,
+    profile_id: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    stream: bool = false,
+    verbose: bool = false,
+    text_parts: std.ArrayList([]const u8) = .empty,
+};
+
+const ParsedArgs = union(enum) { options: Args, exit_code: u8 };
+const Flag = enum { help, lang, level, profile, model, stream, verbose };
+const flags = std.StaticStringMap(Flag).initComptime(.{
+    .{ "-h", .help },           .{ "--help", .help },
+    .{ "--lang", .lang },       .{ "--level", .level },
+    .{ "--profile", .profile }, .{ "--model", .model },
+    .{ "--stream", .stream },   .{ "-v", .verbose },
+    .{ "--verbose", .verbose },
+});
+
+fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !ParsedArgs {
+    var parsed: Args = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (flags.get(arg)) |flag| {
+            switch (flag) {
+                .help => {
+                    try out.writeAll(usage);
+                    return .{ .exit_code = 0 };
+                },
+                .stream => parsed.stream = true,
+                .verbose => parsed.verbose = true,
+                else => {
+                    i += 1;
+                    if (i == args.len) {
+                        err.print("error: {s} needs a value\n", .{arg}) catch {};
+                        return .{ .exit_code = 2 };
+                    }
+                    if (!try setOption(&parsed, flag, args[i], err)) return .{ .exit_code = 2 };
+                },
+            }
+        } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
+            try err.print("error: unknown option {s}\n\n{s}", .{ arg, usage });
+            return .{ .exit_code = 2 };
+        } else if (parsed.action == null) {
+            parsed.action = arg;
+        } else if (std.mem.eql(u8, parsed.action.?, "prompt") and parsed.instruction == null) {
+            parsed.instruction = arg;
+        } else {
+            try parsed.text_parts.append(arena, arg);
+        }
+    }
+    return .{ .options = parsed };
+}
+
+fn setOption(parsed: *Args, flag: Flag, value: []const u8, err: *std.Io.Writer) !bool {
+    switch (flag) {
+        .lang => parsed.lang = value,
+        .level => parsed.level = std.meta.stringToEnum(ai.Level, value) orelse {
+            try err.writeAll("error: --level must be subtle, balanced or strong\n");
+            return false;
+        },
+        .profile => parsed.profile_id = value,
+        .model => parsed.model = value,
+        else => unreachable,
+    }
+    return true;
+}
+
+test "CLI parser keeps prompt instruction and input separate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const result = try parseArgs(arena.allocator(), &.{ "ghostpen-cli", "--stream", "prompt", "Rewrite", "Some", "text", "--lang", "French" }, &writer, &writer);
+    try std.testing.expectEqualStrings("prompt", result.options.action.?);
+    try std.testing.expectEqualStrings("Rewrite", result.options.instruction.?);
+    try std.testing.expectEqualStrings("French", result.options.lang);
+    try std.testing.expectEqual(@as(usize, 2), result.options.text_parts.items.len);
+    try std.testing.expect(result.options.stream);
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    const guard = @import("child_guard.zig");
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and std.mem.eql(u8, args[1], guard.flag)) {
+        const words = try init.arena.allocator().alloc([]const u8, args.len - 2);
+        for (words, args[2..]) |*word, arg| word.* = arg;
+        return guard.main(init.io, words);
+    }
+    guard.exe = try std.process.executablePathAlloc(init.io, init.arena.allocator());
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
 
     var out_buf: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
@@ -60,66 +152,17 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.interface.flush() catch {};
     defer err.interface.flush() catch {};
 
-    var action: ?[]const u8 = null;
-    var instruction: ?[]const u8 = null;
-    var lang: []const u8 = "Spanish";
-    var level: ai.Level = .balanced;
-    var profile_id: ?[]const u8 = null;
-    var model: ?[]const u8 = null;
-    var stream = false;
-    var verbose = false;
-    var text_parts: std.ArrayList([]const u8) = .empty;
+    const parsed = switch (try parseArgs(arena, args, &out.interface, &err.interface)) {
+        .options => |options| options,
+        .exit_code => |code| return code,
+    };
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        const value = struct {
-            fn get(all: []const [:0]const u8, idx: *usize, e: *std.Io.Writer, name: []const u8) ?[]const u8 {
-                idx.* += 1;
-                if (idx.* >= all.len) {
-                    e.print("error: {s} needs a value\n", .{name}) catch {};
-                    return null;
-                }
-                return all[idx.*];
-            }
-        }.get;
-        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            try out.interface.writeAll(usage);
-            return 0;
-        } else if (std.mem.eql(u8, a, "--lang")) {
-            lang = value(args, &i, &err.interface, a) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--level")) {
-            const v = value(args, &i, &err.interface, a) orelse return 2;
-            level = std.meta.stringToEnum(ai.Level, v) orelse {
-                try err.interface.print("error: --level must be subtle, balanced or strong\n", .{});
-                return 2;
-            };
-        } else if (std.mem.eql(u8, a, "--profile")) {
-            profile_id = value(args, &i, &err.interface, a) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--model")) {
-            model = value(args, &i, &err.interface, a) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--stream")) {
-            stream = true;
-        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
-            verbose = true;
-        } else if (std.mem.startsWith(u8, a, "-") and a.len > 1) {
-            try err.interface.print("error: unknown option {s}\n\n{s}", .{ a, usage });
-            return 2;
-        } else if (action == null) {
-            action = a;
-        } else if (std.mem.eql(u8, action.?, "prompt") and instruction == null) {
-            instruction = a;
-        } else {
-            try text_parts.append(arena, a);
-        }
-    }
-
-    const s = loadSettings(io, gpa, arena, init.environ_map, if (verbose) &err.interface else null) catch |e| {
+    const s = loadSettings(io, gpa, arena, init.environ_map, if (parsed.verbose) &err.interface else null) catch |e| {
         try err.interface.print("error: can't read the settings: {s}\n", .{@errorName(e)});
         return 1;
     };
 
-    const act = action orelse {
+    const act = parsed.action orelse {
         try err.interface.writeAll(usage);
         return 2;
     };
@@ -130,19 +173,7 @@ pub fn main(init: std.process.Init) !u8 {
     ai.local_resolver = &resolveLocal;
     defer local_llm.unload(io);
 
-    if (std.mem.eql(u8, act, "models")) {
-        const own = llm_models.ownDir(arena, init.environ_map) orelse {
-            try err.interface.writeAll("error: no data directory (HOME is not set)\n");
-            return 1;
-        };
-        const st = try llm_models.status(io, arena, try llm_models.dirs(arena, own, init.environ_map));
-        for (st.models) |m| {
-            try out.interface.print("{s}\t{s}\t{d:.1} GB\t{s}\n", .{ m.id, m.name, @as(f64, @floatFromInt(m.size)) / 1e9, if (m.path.len > 0) m.path else if (m.partial > 0) "partial download" else "not downloaded" });
-        }
-        for (st.others) |o| try out.interface.print("{s}\t{s}\t{d:.1} GB\tfound on disk\n", .{ o.id, o.name, @as(f64, @floatFromInt(o.size)) / 1e9 });
-        return 0;
-    }
-
+    if (std.mem.eql(u8, act, "models")) return listModels(io, arena, init.environ_map, &out.interface, &err.interface);
     if (std.mem.eql(u8, act, "profiles")) {
         for (s.profiles) |p| {
             try out.interface.print("{s} {s}\t{s}\t{s}\t{s}\n", .{ if (std.mem.eql(u8, p.id, s.activeProfileId)) "*" else " ", p.id, p.name, p.model, p.baseUrl });
@@ -150,48 +181,73 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    return runAction(init, s, parsed, act, &out.interface, &err.interface);
+}
+
+fn listModels(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const own = llm_models.ownDir(arena, env) orelse {
+        try err.writeAll("error: no data directory (HOME is not set)\n");
+        return 1;
+    };
+    const st = try llm_models.status(io, arena, try llm_models.dirs(arena, own, env));
+    for (st.models) |m| {
+        try out.print("{s}\t{s}\t{d:.1} GB\t{s}\n", .{ m.id, m.name, @as(f64, @floatFromInt(m.size)) / 1e9, if (m.path.len > 0) m.path else if (m.partial > 0) "partial download" else "not downloaded" });
+    }
+    for (st.others) |o| try out.print("{s}\t{s}\t{d:.1} GB\tfound on disk\n", .{ o.id, o.name, @as(f64, @floatFromInt(o.size)) / 1e9 });
+    return 0;
+}
+
+fn runAction(init: std.process.Init, s: settings.Settings, parsed: Args, act: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
     var profile = s.activeProfile();
-    if (profile_id) |id| {
+    if (parsed.profile_id) |id| {
         for (s.profiles) |p| {
             if (std.mem.eql(u8, p.id, id)) {
                 profile = p;
                 break;
             }
         } else {
-            try err.interface.print("error: no profile '{s}' (see `ghostpen-cli profiles`)\n", .{id});
+            try err.print("error: no profile '{s}' (see `ghostpen-cli profiles`)\n", .{id});
             return 1;
         }
     }
 
     const system: []const u8 = if (std.mem.eql(u8, act, "prompt")) blk: {
-        const ins = instruction orelse {
-            try err.interface.writeAll("error: `prompt` needs an instruction\n");
+        const ins = parsed.instruction orelse {
+            try err.writeAll("error: `prompt` needs an instruction\n");
             return 2;
         };
         break :blk try ai.instructionPrompt(arena, ins);
-    } else if (try ai.builtinPrompt(arena, act, lang, level)) |p| p else blk: {
+    } else if (try ai.builtinPrompt(arena, act, parsed.lang, parsed.level)) |p| p else blk: {
         for (s.customActions) |c| if (std.mem.eql(u8, c.id, act)) {
             if (c.model.len > 0) profile.model = c.model;
             break :blk c.prompt;
         };
-        try err.interface.print("error: Unknown action: {s}\n", .{act});
+        try err.print("error: Unknown action: {s}\n", .{act});
         return 1;
     };
-    if (model) |m| profile.model = m;
+    if (parsed.model) |m| profile.model = m;
 
-    const text = if (text_parts.items.len > 0)
-        try std.mem.join(arena, " ", text_parts.items)
+    const text = if (parsed.text_parts.items.len > 0)
+        try std.mem.join(arena, " ", parsed.text_parts.items)
     else
-        try readStdin(io, arena);
+        stripBom(try @import("stdin_text.zig").read(io, arena, 4 * 1024 * 1024));
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
-        try err.interface.writeAll("error: no text (give TEXT or pipe it on stdin)\n");
+        try err.writeAll("error: no text (give TEXT or pipe it on stdin)\n");
         return 2;
     }
 
-    if (verbose) try err.interface.print("profile {s} · model {s} · {s}\n", .{ profile.id, profile.model, profile.baseUrl });
+    if (parsed.verbose) try err.print("profile {s} · model {s} · {s}\n", .{ profile.id, profile.model, profile.baseUrl });
 
+    return runRequest(init, parsed.stream, .{ .profile = profile, .system = system, .user = .{ .text = text } }, out, err);
+}
+
+fn runRequest(init: std.process.Init, stream: bool, req: ai.Request, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
     var diag: ai.Diag = .{};
-    const req: ai.Request = .{ .profile = profile, .system = system, .user = .{ .text = text } };
     const result = if (stream) blk: {
         const Print = struct {
             w: *std.Io.Writer,
@@ -203,17 +259,17 @@ pub fn main(init: std.process.Init) !u8 {
                 self.w.flush() catch {};
             }
         };
-        var p: Print = .{ .w = &out.interface, .arena = arena };
-        const final = ai.completeStream(io, gpa, arena, req, &p, Print.chunk, &diag) catch |e| return report(&err.interface, e, diag);
-        try out.interface.writeAll("\n");
+        var p: Print = .{ .w = out, .arena = arena };
+        const final = ai.completeStream(io, gpa, arena, .{ .req = req, .diag = &diag }, &p, Print.chunk) catch |e| return report(err, e, diag);
+        try out.writeAll("\n");
         // The stream was the model's reasoning and a retry replaced it: print the answer.
         if (!std.mem.eql(u8, std.mem.trim(u8, p.streamed.items, " \t\r\n"), final)) {
-            try out.interface.print("--- answer:\n{s}\n", .{final});
+            try out.print("--- answer:\n{s}\n", .{final});
         }
         break :blk final;
-    } else ai.complete(io, gpa, arena, req, &diag) catch |e| return report(&err.interface, e, diag);
+    } else ai.complete(io, gpa, arena, req, &diag) catch |e| return report(err, e, diag);
 
-    if (!stream) try out.interface.print("{s}\n", .{result});
+    if (!stream) try out.print("{s}\n", .{result});
     return 0;
 }
 
@@ -229,23 +285,13 @@ fn resolveLocal(arena: std.mem.Allocator, profile: settings.Profile, diag: *ai.D
         return error.AiFailed;
     };
     const d = llm_models.dirs(arena, own, cli_env) catch return error.OutOfMemory;
-    const model = if (profile.model.len > 0) profile.model else llm_models.default_id;
-    const path = llm_models.resolve(cli_io, arena, d, model) orelse {
-        diag.message = std.fmt.allocPrint(arena, "The model \"{s}\" isn't downloaded (see `ghostpen-cli models`; download it in GhostPen's Settings).", .{model}) catch return error.OutOfMemory;
-        return error.AiFailed;
-    };
+    const path = try @import("local_model_path.zig").require(cli_io, arena, d, profile.model, " (see `ghostpen-cli models`; download it in GhostPen's Settings).", diag);
     const self = std.process.executablePathAlloc(cli_io, arena) catch {
         diag.message = "Can't find this executable's directory.";
         return error.AiFailed;
     };
     const exe = std.fs.path.join(arena, &.{ std.fs.path.dirname(self) orelse ".", if (builtin.os.tag == .windows) "ghostpen.exe" else "ghostpen" }) catch return error.OutOfMemory;
     return .{ .exe = exe, .model = path, .mmproj = llm_models.projector(cli_io, arena, d, path), .ctx = cli_local.ctxTokens, .gpu = cli_local.gpu, .moe_pct = cli_local.moePct, .idle_minutes = 0 };
-}
-
-fn readStdin(io: std.Io, arena: std.mem.Allocator) ![]u8 {
-    var buf: [4096]u8 = undefined;
-    var r = std.Io.File.stdin().readerStreaming(io, &buf);
-    return stripBom(try r.interface.allocRemaining(arena, .limited(4 * 1024 * 1024)));
 }
 
 /// Without a leading UTF-8 byte-order mark: Windows PowerShell pipes one to

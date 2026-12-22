@@ -241,3 +241,8 @@ test "remember moves a voice, forget drops it, files round-trip" {
     try std.testing.expectEqual(@as(usize, 2), back.voices.len);
     try std.testing.expectEqual(@as(usize, 1), (try forget(a, back.voices, "ANA")).len);
 }
+
+pub fn dataPath(arena: std.mem.Allocator) ![]const u8 {
+    const base = try @import("oriel").paths.appData(arena, .{ .name = "GhostPen" });
+    return std.fs.path.join(arena, &.{ base, file_name });
+}

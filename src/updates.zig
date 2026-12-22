@@ -19,7 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const oriel = @import("oriel");
 const app = @import("oriel_app");
-const main = @import("main.zig");
+const services = @import("app_services.zig");
 const settings_mod = @import("settings.zig");
 
 const updater = oriel.updater;
@@ -61,12 +61,12 @@ pub const InstallKind = enum {
 pub fn installKind() InstallKind {
     if (builtin.os.tag == .windows) return .windows;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.process.executablePath(main.io, &buf) catch return .source;
+    const n = std.process.executablePath(services.io(), &buf) catch return .source;
     const exe = buf[0..n];
     if (builtin.os.tag == .macos) {
         return if (std.mem.indexOf(u8, exe, ".app/Contents/MacOS/") != null) .macos_app else .source;
     }
-    if (updater.runningAsAppImage(main.io, gpa) catch false) return .appimage;
+    if (updater.runningAsAppImage(services.io(), gpa) catch false) return .appimage;
     if (std.mem.startsWith(u8, exe, "/usr/") or std.mem.startsWith(u8, exe, "/opt/")) return .package;
     return .source;
 }
@@ -123,13 +123,13 @@ pub const CheckResult = struct {
     releases_url: []const u8 = releases_url,
 };
 
-pub const Progress = struct { downloaded: u64, total: ?u64 };
+const Progress = @import("app_events.zig").UpdateProgress;
 
 pub const Commands = struct {
     pub fn app_info(arena: std.mem.Allocator) !AppInfo {
         const kind = installKind();
-        mutex.lockUncancelable(main.io);
-        defer mutex.unlock(main.io);
+        mutex.lockUncancelable(services.io());
+        defer mutex.unlock(services.io());
         return .{
             .version = version,
             .install_kind = @tagName(kind),
@@ -142,8 +142,8 @@ pub const Commands = struct {
     pub fn update_check(arena: std.mem.Allocator) !CheckResult {
         const kind = installKind();
         const found = check(arena) catch |err| return oriel.ipc.fail("Couldn't check for updates ({s}).", .{errorText(err)});
-        mutex.lockUncancelable(main.io);
-        defer mutex.unlock(main.io);
+        mutex.lockUncancelable(services.io());
+        defer mutex.unlock(services.io());
         const already = if (installed_version) |v| (if (found) |f| std.mem.eql(u8, v, f) else false) else false;
         return .{
             .available = found != null,
@@ -163,9 +163,9 @@ pub const Commands = struct {
 
     /// Start the installed version (after `update_install`).
     pub fn update_restart(_: std.mem.Allocator) !void {
-        const dest = updater.resolveDestPath(main.io, gpa, null) catch |err| return oriel.ipc.fail("Can't restart: {s}", .{@errorName(err)});
+        const dest = updater.resolveDestPath(services.io(), gpa, null) catch |err| return oriel.ipc.fail("Can't restart: {s}", .{@errorName(err)});
         defer gpa.free(dest);
-        updater.restart(main.io, dest) catch |err| return oriel.ipc.fail("Can't restart: {s}", .{@errorName(err)});
+        updater.restart(services.io(), dest) catch |err| return oriel.ipc.fail("Can't restart: {s}", .{@errorName(err)});
     }
 };
 
@@ -175,9 +175,9 @@ pub const Commands = struct {
 /// the lock: another check or an install may free `pending` right after),
 /// or null when this is the newest.
 fn check(out: std.mem.Allocator) !?[]u8 {
-    var found = try updater.checkForUpdate(main.io, gpa, config());
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    var found = try updater.checkForUpdate(services.io(), gpa, config());
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     if (pending) |*p| p.deinit();
     pending = null;
     if (found) |*f| {
@@ -196,25 +196,25 @@ fn check(out: std.mem.Allocator) !?[]u8 {
 fn install() ![]u8 {
     if (busy.swap(true, .acq_rel)) return error.UpdateInProgress;
     defer busy.store(false, .release);
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     const update = pending orelse {
-        mutex.unlock(main.io);
+        mutex.unlock(services.io());
         return error.NoUpdateChecked;
     };
     pending = null; // ours now: a check meanwhile won't free it
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
     var u = update;
     var given_back = false;
     defer if (!given_back) u.deinit();
 
     const Progress_ = struct {
         fn cb(_: ?*anyopaque, downloaded: u64, total: ?u64) void {
-            main.events.emit(.@"ghostpen://update-progress", Progress{ .downloaded = downloaded, .total = total });
+            @import("app_events.zig").events.emit(.@"ghostpen://update-progress", Progress{ .downloaded = downloaded, .total = total });
         }
     };
-    const dest = updater.download(main.io, gpa, u, .{ .progress = .{ .callback = Progress_.cb } }) catch |err| {
-        mutex.lockUncancelable(main.io);
-        defer mutex.unlock(main.io);
+    const dest = updater.download(services.io(), gpa, u, .{ .progress = .{ .callback = Progress_.cb } }) catch |err| {
+        mutex.lockUncancelable(services.io());
+        defer mutex.unlock(services.io());
         if (pending == null) {
             pending = u;
             given_back = true;
@@ -225,8 +225,8 @@ fn install() ![]u8 {
     const new_version = try gpa.dupe(u8, u.version);
     errdefer gpa.free(new_version);
 
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     if (installed_version) |v| gpa.free(v);
     installed_version = gpa.dupe(u8, new_version) catch null;
     log.info("installed GhostPen {s}; it applies on the next start", .{new_version});
@@ -236,17 +236,17 @@ fn install() ![]u8 {
 // ---- automatic updates ------------------------------------------------------------------
 
 fn autoLoop() void {
-    main.io.sleep(.fromSeconds(60), .awake) catch return;
+    services.io().sleep(.fromSeconds(60), .awake) catch return;
     while (true) {
         autoCheck();
-        main.io.sleep(.fromSeconds(12 * 60 * 60), .awake) catch return;
+        services.io().sleep(.fromSeconds(12 * 60 * 60), .awake) catch return;
     }
 }
 
 fn autoCheck() void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const s = main.shared.get(main.io, arena_state.allocator()) catch |err| {
+    const s = services.context.?.shared.get(services.io(), arena_state.allocator()) catch |err| {
         log.warn("update check skipped: no settings ({s})", .{@errorName(err)});
         return;
     };
@@ -258,10 +258,10 @@ fn autoCheck() void {
     const owned_version = found orelse return;
     defer gpa.free(owned_version);
 
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     const seen = if (notified_version) |n| std.mem.eql(u8, n, owned_version) else false;
     const done = if (installed_version) |i| std.mem.eql(u8, i, owned_version) else false;
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
     if (seen or done) return;
 
     const kind = installKind();
@@ -277,8 +277,8 @@ fn autoCheck() void {
     } else {
         notify("GhostPen {s} is available", "Download it from the GhostPen website (Settings → About & updates).", owned_version);
     }
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     if (notified_version) |n| gpa.free(n);
     notified_version = gpa.dupe(u8, owned_version) catch null;
 }

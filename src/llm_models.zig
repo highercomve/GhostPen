@@ -47,8 +47,7 @@ pub const catalog = [_]Entry{
 pub const default_id = "gemma-4-e4b-it";
 
 pub fn find(id: []const u8) ?Entry {
-    for (catalog) |e| if (std.mem.eql(u8, e.id, id)) return e;
-    return null;
+    return @import("model_catalog.zig").lookup(Entry, &catalog, id);
 }
 
 pub fn url(arena: std.mem.Allocator, e: Entry) ![]const u8 {
@@ -121,38 +120,42 @@ pub fn ownDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]
 /// the app at start (oriel.paths.appExternal's parent).
 pub var android_data_dir: ?[]const u8 = null;
 
-fn platformDataDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
-    if (builtin.abi.isAndroid()) return android_data_dir;
-    return switch (builtin.os.tag) {
-        .windows => env.get("LOCALAPPDATA"),
-        .macos => if (env.get("HOME")) |h| std.fs.path.join(arena, &.{ h, "Library", "Application Support" }) catch null else null,
-        else => blk: {
-            if (env.get("XDG_DATA_HOME")) |d| if (d.len > 0) break :blk d;
-            const h = env.get("HOME") orelse break :blk null;
-            break :blk std.fs.path.join(arena, &.{ h, ".local", "share" }) catch null;
-        },
-    };
+fn macDataDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+    const home = env.get("HOME") orelse return null;
+    return std.fs.path.join(arena, &.{ home, "Library", "Application Support" }) catch null;
 }
 
-/// GhostPen's own config file (`~/.config/ghostpen/<name>` on Linux, what
-/// the user's own words call the settings home): where the model runner
-/// keeps its remembered plans (src/llm_helper.zig). Null come from nowhere:
-/// the helper then plans from scratch every time, as before.
+fn platformDataDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+    if (builtin.abi.isAndroid()) return android_data_dir;
+    return storageDir(arena, env, .data);
+}
+
+/// GhostPen's config file under the platform's configuration directory.
 fn configFile(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const base = switch (builtin.os.tag) {
+    const dir = storageDir(arena, env, .config) orelse return null;
+    return std.fs.path.join(arena, &.{ dir, "ghostpen", name }) catch null;
+}
+
+const Storage = enum { config, data };
+
+fn storageDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map, kind: Storage) ?[]const u8 {
+    return switch (builtin.os.tag) {
         .windows => env.get("LOCALAPPDATA"),
-        .macos => blk: {
-            if (env.get("HOME")) |h| break :blk std.fs.path.join(arena, &.{ h, "Library", "Application Support" }) catch null;
-            break :blk null;
-        },
+        .macos => macDataDir(arena, env),
         else => blk: {
-            if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) break :blk d;
-            const h = env.get("HOME") orelse break :blk null;
-            break :blk std.fs.path.join(arena, &.{ h, ".config" }) catch null;
+            const override = switch (kind) {
+                .data => "XDG_DATA_HOME",
+                .config => "XDG_CONFIG_HOME",
+            };
+            if (env.get(override)) |dir| if (dir.len > 0) break :blk dir;
+            const home = env.get("HOME") orelse break :blk null;
+            const suffix: []const []const u8 = switch (kind) {
+                .data => &.{ home, ".local", "share" },
+                .config => &.{ home, ".config" },
+            };
+            break :blk std.fs.path.join(arena, suffix) catch null;
         },
     };
-    const dir = base orelse return null;
-    return std.fs.path.join(arena, &.{ dir, "ghostpen", name }) catch null;
 }
 
 /// The embedding model GhostReel uses (and GhostPen serves to it): 768-dim
@@ -287,27 +290,20 @@ pub fn status(io: std.Io, arena: std.mem.Allocator, d: Dirs) !Status {
     return .{ .dir = d.own, .models = models.items, .others = try scanOthers(io, arena, d) };
 }
 
-/// Chat-model GGUFs in the other apps' folders that aren't catalog files
+/// Chat-model GGUFs in the model folders that aren't catalog files
 /// (no projectors, speculative-decoding heads or embedding models).
 fn scanOthers(io: std.Io, arena: std.mem.Allocator, d: Dirs) ![]LocalFile {
     var out: std.ArrayList(LocalFile) = .empty;
-    for (d.others) |root| {
+    for (0..d.others.len + 1) |i| {
+        const root = if (i == 0) d.own else d.others[i - 1];
         var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         var walker = dir.walk(arena) catch continue;
         defer endWalk(io, &walker);
         while (walker.next(io) catch null) |entry| {
-            if (entry.depth() > 4 or (entry.kind != .file and entry.kind != .sym_link)) continue;
             const base = entry.basename;
-            if (!std.ascii.endsWithIgnoreCase(base, ".gguf")) continue;
-            if (containsIgnoreCase(base, "mmproj") or std.ascii.startsWithIgnoreCase(base, "mtp-") or containsIgnoreCase(base, "embed")) continue;
-            // A split model loads from its first part.
-            if (containsIgnoreCase(base, "-of-") and !containsIgnoreCase(base, "-00001-of-")) continue;
-            var in_catalog = false;
-            for (catalog) |e| {
-                if (std.ascii.eqlIgnoreCase(e.file, base)) in_catalog = true;
-            }
-            if (in_catalog) continue;
+            if (entry.depth() > 4 or (entry.kind != .file and entry.kind != .sym_link)) continue;
+            if (!isOtherChatModel(base)) continue;
             const st = entry.dir.statFile(io, base, .{}) catch continue;
             if (st.size < 100 * 1024 * 1024) continue;
             const path = try std.fs.path.join(arena, &.{ root, entry.path });
@@ -321,6 +317,17 @@ fn scanOthers(io: std.Io, arena: std.mem.Allocator, d: Dirs) ![]LocalFile {
         }
     }
     return out.items;
+}
+
+fn isOtherChatModel(base: []const u8) bool {
+    if (!std.ascii.endsWithIgnoreCase(base, ".gguf")) return false;
+    if (containsIgnoreCase(base, "mmproj") or std.ascii.startsWithIgnoreCase(base, "mtp-") or containsIgnoreCase(base, "embed")) return false;
+    // A split model loads from its first part.
+    if (containsIgnoreCase(base, "-of-") and !containsIgnoreCase(base, "-00001-of-")) return false;
+    for (catalog) |e| {
+        if (std.ascii.eqlIgnoreCase(e.file, base)) return false;
+    }
+    return true;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -377,16 +384,23 @@ pub fn endExclusive() void {
 /// then its image projector when it has one and that's missing. Each file
 /// resumes a `.part`, is checked against its SHA-256, then renamed.
 /// `on_progress(ctx, p)` at most every 200 ms. Returns the model's path.
+pub const Download = struct {
+    d: Dirs,
+    id: []const u8,
+    status_out: *std.http.Status,
+};
+
 pub fn download(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    d: Dirs,
-    id: []const u8,
+    download_args: Download,
     ctx: anytype,
     comptime on_progress: fn (@TypeOf(ctx), Progress) void,
-    status_out: *std.http.Status,
 ) ![]const u8 {
+    const d = download_args.d;
+    const id = download_args.id;
+    const status_out = download_args.status_out;
     const e = find(id) orelse return error.UnknownModel;
     if (downloading.swap(true, .acq_rel)) return error.Busy;
     defer downloading.store(false, .release);
@@ -394,12 +408,12 @@ pub fn download(
 
     try std.Io.Dir.cwd().createDirPath(io, d.own);
     const model_path = resolve(io, arena, d, id) orelse
-        try fetchFile(io, gpa, arena, d, id, e.file, try url(arena, e), e.size, e.sha256, "", ctx, on_progress, status_out);
+        try fetchFile(io, gpa, arena, .{ .d = d, .id = id, .name = e.file, .target_url = try url(arena, e), .size = e.size, .sha256 = e.sha256, .what = "", .status_out = status_out }, ctx, on_progress);
     if (e.projector) |pj| {
         if (projector(io, arena, d, model_path) == null) {
             // Next to the model (another app's folder is never written: then ours).
             const name = try projectorName(arena, std.fs.path.basename(model_path));
-            _ = try fetchFile(io, gpa, arena, d, id, name, try repoUrl(arena, e.repo, pj.file), pj.size, pj.sha256, "image projector: ", ctx, on_progress, status_out);
+            _ = try fetchFile(io, gpa, arena, .{ .d = d, .id = id, .name = name, .target_url = try repoUrl(arena, e.repo, pj.file), .size = pj.size, .sha256 = pj.sha256, .what = "image projector: ", .status_out = status_out }, ctx, on_progress);
         }
     }
     return model_path;
@@ -407,32 +421,40 @@ pub fn download(
 
 /// One file that isn't a catalog model (a whisper model) into `own/name`:
 /// the same one-download-at-a-time rule, Pause, resume and checksum.
-pub fn downloadFile(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
+pub const DownloadFile = struct {
     own: []const u8,
     id: []const u8,
     name: []const u8,
     target_url: []const u8,
     size: u64,
     sha256: []const u8,
+    status_out: *std.http.Status,
+};
+
+pub fn downloadFile(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    download_args: DownloadFile,
     ctx: anytype,
     comptime on_progress: fn (@TypeOf(ctx), Progress) void,
-    status_out: *std.http.Status,
 ) ![]const u8 {
+    const own = download_args.own;
+    const id = download_args.id;
+    const name = download_args.name;
+    const target_url = download_args.target_url;
+    const size = download_args.size;
+    const sha256 = download_args.sha256;
+    const status_out = download_args.status_out;
     if (downloading.swap(true, .acq_rel)) return error.Busy;
     defer downloading.store(false, .release);
     cancel_flag.store(false, .release);
     try std.Io.Dir.cwd().createDirPath(io, own);
-    return fetchFile(io, gpa, arena, .{ .own = own, .others = &.{} }, id, name, target_url, size, sha256, "", ctx, on_progress, status_out);
+    return fetchFile(io, gpa, arena, .{ .d = .{ .own = own, .others = &.{} }, .id = id, .name = name, .target_url = target_url, .size = size, .sha256 = sha256, .what = "", .status_out = status_out }, ctx, on_progress);
 }
 
 /// One file into `d.own/name`: resumed, verified, renamed; its path.
-fn fetchFile(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
+const FetchFile = struct {
     d: Dirs,
     id: []const u8,
     name: []const u8,
@@ -440,35 +462,29 @@ fn fetchFile(
     size: u64,
     sha256: []const u8,
     what: []const u8,
+    status_out: *std.http.Status,
+};
+
+fn fetchFile(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    options: FetchFile,
     ctx: anytype,
     comptime on_progress: fn (@TypeOf(ctx), Progress) void,
-    status_out: *std.http.Status,
 ) ![]const u8 {
-    const e: struct { size: u64, sha256: []const u8, file: []const u8 } = .{ .size = size, .sha256 = sha256, .file = name };
+    const d = options.d;
+    const id = options.id;
+    const name = options.name;
+    const target_url = options.target_url;
+    const sha256 = options.sha256;
+    const status_out = options.status_out;
+    const e: struct { size: u64, sha256: []const u8, file: []const u8 } = .{ .size = options.size, .sha256 = sha256, .file = name };
     const final = try std.fs.path.join(arena, &.{ d.own, name });
     const part = try std.fmt.allocPrint(arena, "{s}.part", .{final});
 
-    // Resume: hash what's there, then ask for the rest.
-    var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
-    var have: u64 = 0;
-    if (std.Io.Dir.cwd().openFile(io, part, .{})) |f| {
-        defer f.close(io);
-        var rbuf: [256 * 1024]u8 = undefined;
-        var r = f.reader(io, &rbuf);
-        on_progress(ctx, .{ .id = id, .state = "verifying", .done = 0, .total = e.size, .message = try std.fmt.allocPrint(arena, "{s}Checking the partial download…", .{what}) });
-        while (true) {
-            if (cancel_flag.load(.acquire)) return error.Cancelled;
-            const chunk = r.interface.peekGreedy(1) catch break;
-            hasher.update(chunk);
-            have += chunk.len;
-            r.interface.toss(chunk.len);
-        }
-        if (have > e.size) {
-            deleteIfThere(io, part);
-            hasher = .init(.{});
-            have = 0;
-        }
-    } else |_| {}
+    var partial = try hashPartial(io, arena, part, options, ctx, on_progress);
+    const have = partial.have;
 
     var file = if (have > 0)
         try std.Io.Dir.cwd().openFile(io, part, .{ .mode = .write_only })
@@ -481,7 +497,7 @@ fn fetchFile(
         .io = io,
         .file = file,
         .pos = have,
-        .hasher = &hasher,
+        .hasher = &partial.hasher,
         .id = id,
         .total = e.size,
         .ctx = ctx,
@@ -524,17 +540,47 @@ fn fetchFile(
     file.close(io);
     closed = true;
 
-    if (sink.pos != e.size) return error.Incomplete;
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    if (!std.mem.eql(u8, &hex, e.sha256)) {
-        deleteIfThere(io, part);
-        return error.ChecksumMismatch;
-    }
+    try verifyDownload(io, part, sink.pos, options, &partial.hasher);
     try std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), final, io);
     log.info("downloaded {s}", .{e.file});
     return final;
+}
+
+fn verifyDownload(io: std.Io, part: []const u8, pos: u64, options: FetchFile, hasher: *std.crypto.hash.sha2.Sha256) !void {
+    if (pos != options.size) return error.Incomplete;
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &hex, options.sha256)) {
+        deleteIfThere(io, part);
+        return error.ChecksumMismatch;
+    }
+}
+
+const Partial = struct { have: u64 = 0, hasher: std.crypto.hash.sha2.Sha256 = .init(.{}) };
+
+fn hashPartial(io: std.Io, arena: std.mem.Allocator, part: []const u8, options: FetchFile, ctx: anytype, comptime on_progress: fn (@TypeOf(ctx), Progress) void) !Partial {
+    var partial: Partial = .{};
+    if (std.Io.Dir.cwd().openFile(io, part, .{})) |f| {
+        defer f.close(io);
+        var rbuf: [256 * 1024]u8 = undefined;
+        var r = f.reader(io, &rbuf);
+        on_progress(ctx, .{ .id = options.id, .state = "verifying", .done = 0, .total = options.size, .message = try std.fmt.allocPrint(arena, "{s}Checking the partial download…", .{options.what}) });
+        while (true) {
+            if (cancel_flag.load(.acquire)) return error.Cancelled;
+            const chunk = r.interface.peekGreedy(1) catch break;
+            partial.hasher.update(chunk);
+            partial.have += chunk.len;
+            r.interface.toss(chunk.len);
+        }
+        if (partial.have > options.size) {
+            deleteIfThere(io, part);
+            partial.hasher = .init(.{});
+            partial.have = 0;
+        }
+    } else |_| {}
+
+    return partial;
 }
 
 /// GET `target` from byte `have` on into `w`. The status (and, resuming, the
@@ -633,18 +679,7 @@ fn Sink(comptime Ctx: type, comptime on_progress: fn (Ctx, Progress) void) type 
 
         fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
             const self: *Self = @alignCast(@fieldParentPtr("writer", w));
-            try self.put(w.buffered());
-            w.end = 0;
-            var n: usize = 0;
-            for (data[0 .. data.len - 1]) |d| {
-                try self.put(d);
-                n += d.len;
-            }
-            for (0..splat) |_| {
-                try self.put(data[data.len - 1]);
-                n += data[data.len - 1].len;
-            }
-            return n;
+            return @import("writer_drain.zig").forward(w, data, splat, self, Self.put);
         }
 
         fn put(self: *Self, bytes: []const u8) std.Io.Writer.Error!void {

@@ -533,7 +533,7 @@ export interface LlmProgress {
 }
 
 /** Stop the running request (built-in model only). */
-export const cancelAi = () => invoke<void>("cancel_ai");
+export const cancelAi = (scope: "menu" | "summary" = "menu") => invoke<void>("cancel_ai", { scope });
 export const llmModelsStatus = () => invoke<LlmStatus>("llm_models_status");
 /** Resolves when the download finishes; progress arrives as `ghostpen://llm-download`. */
 export const llmDownloadModel = (id: string) => invoke<void>("llm_download_model", { id });
@@ -733,6 +733,7 @@ export const meetingsSaveNotes = (id: string, text: string) => invoke<void>("mee
 export const meetingsChatStatus = (id: string) => invoke<MeetingChatProgress | null>("meetings_chat_status", { id });
 export const meetingsDelete = (id: string) => invoke<void>("meetings_delete", { id });
 /** Run a step again: "transcribe" (and what follows), "speakers" or "proofread". */
+export const meetingsStopTranscription = (id: string) => invoke<boolean>("meetings_stop_transcription", { id });
 export const meetingsReprocess = (id: string, step: "transcribe" | "speakers" | "proofread" | "summary") =>
   invoke<void>("meetings_reprocess", { id, step });
 /** Ask about a meeting; the answer is saved with it (`note`: replace that answer). */

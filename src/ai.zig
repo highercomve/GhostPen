@@ -6,6 +6,7 @@
 //! errors. Editing actions keep thinking off; the Summary reader can request
 //! it explicitly and receive it separately from the answer.
 
+const http_timeout = @import("http_timeout.zig");
 const std = @import("std");
 const settings = @import("settings.zig");
 const local_llm = @import("local_llm.zig");
@@ -131,10 +132,12 @@ pub const UserContent = union(enum) {
 };
 
 pub const Request = struct {
+    cancellation: ?local_llm.Cancellation = null,
     profile: Profile,
     system: []const u8,
     user: UserContent,
     observer: ?telemetry.Observer = null,
+    report_endpoint_body: bool = true,
 };
 const EndpointUsage = struct { prompt_tokens: ?u64 = null, completion_tokens: ?u64 = null };
 
@@ -192,17 +195,26 @@ fn endpoint(arena: std.mem.Allocator, base_url: []const u8, path: []const u8) ![
 
 /// One HTTP exchange, bounded by `request_timeout_ms`. The response body is
 /// written to `sink`; the status is returned. Network failures set `diag`.
-fn exchange(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
+const ExchangeOptions = struct {
+    cancellation: ?local_llm.Cancellation = null,
     method: std.http.Method,
     url: []const u8,
     api_key: []const u8,
     body: ?[]const u8,
+};
+
+fn exchange(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    options: ExchangeOptions,
     sink: *std.Io.Writer,
     diag: *Diag,
 ) Error!std.http.Status {
+    const method = options.method;
+    const url = options.url;
+    const api_key = options.api_key;
+    const body = options.body;
     const auth: ?[]const u8 = if (api_key.len > 0) try std.fmt.allocPrint(arena, "Bearer {s}", .{api_key}) else null;
 
     const Fetch = struct {
@@ -226,16 +238,13 @@ fn exchange(
             try w.flush();
             return res.status;
         }
-        fn sleep(i: std.Io, ms: u32) void {
-            i.sleep(.fromMilliseconds(ms), .awake) catch {};
-        }
     };
-    const Outcome = union(enum) { done: anyerror!std.http.Status, timeout: void };
+    const Outcome = union(enum) { done: anyerror!std.http.Status, timeout: bool };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
     sel.concurrent(.done, Fetch.run, .{ io, gpa, method, url, auth, body, sink }) catch return fail(diag, "Could not start the request.");
     // The fetch points into this frame: never return while it may still run.
-    sel.concurrent(.timeout, Fetch.sleep, .{ io, request_timeout_ms }) catch {
+    sel.concurrent(.timeout, http_timeout.Wait(local_llm.Cancellation, local_llm.Cancellation.cancelled).run, .{ io, request_timeout_ms, options.cancellation }) catch {
         sel.cancelDiscard();
         return fail(diag, "Could not start the request.");
     };
@@ -245,7 +254,7 @@ fn exchange(
     };
     sel.cancelDiscard();
     return switch (first) {
-        .timeout => fail(diag, "Request timed out \u{2014} is the endpoint reachable?"),
+        .timeout => |cancelled| if (cancelled) fail(diag, "Request cancelled.") else fail(diag, "Request timed out \u{2014} is the endpoint reachable?"),
         .done => |r| r catch |err| switch (err) {
             error.ConnectionRefused, error.UnknownHostName, error.NetworkUnreachable, error.HostUnreachable, error.ConnectionResetByPeer, error.ConnectionTimedOut => fail(diag, "Could not connect to the endpoint."),
             error.UnsupportedUriScheme, error.UriMissingHost, error.InvalidFormat, error.UnexpectedCharacter, error.InvalidPort => fail(diag, "The endpoint URL is not valid."),
@@ -273,12 +282,21 @@ fn apiError(arena: std.mem.Allocator, diag: *Diag, status: std.http.Status, body
     return failFmt(arena, diag, "API {d} {s}: {s}{s}", .{ @intFromEnum(status), phrase, text, if (text.len < std.mem.trim(u8, body, " \t\r\n").len) "\u{2026}" else "" });
 }
 
-/// The first `max` bytes of `s`, cut back to a UTF-8 boundary.
-fn truncate(s: []const u8, max: usize) []const u8 {
-    if (s.len <= max) return s;
-    var end = max;
-    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
-    return s[0..end];
+const truncate = @import("text.zig").truncate;
+
+fn exchangeCompletion(resources: local_llm.Resources, req: Request, body: []const u8, writer: *std.Io.Writer, diag: *Diag) Error!std.http.Status {
+    const url = try endpoint(resources.arena, req.profile.baseUrl, "/chat/completions");
+    return exchange(resources.io, resources.gpa, resources.arena, .{ .method = .POST, .url = url, .api_key = req.profile.apiKey, .body = body, .cancellation = req.cancellation }, writer, diag);
+}
+
+fn reportEndpointUsage(req: Request, usage_result: ?EndpointUsage) void {
+    if (req.observer) |o| o.emit(.{ .stage = .complete, .stats = .{
+        .model = req.profile.model,
+        .backend = req.profile.name,
+        .requests = 1,
+        .promptTokens = if (usage_result) |usage| usage.prompt_tokens else null,
+        .generatedTokens = if (usage_result) |usage| usage.completion_tokens else null,
+    } });
 }
 
 /// One non-streamed completion; the reasoning blocks are stripped.
@@ -287,54 +305,62 @@ fn postCompletion(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, 
     const body = try buildBody(arena, req, thinking, false);
     var out: Capped = .{ .arena = arena };
     out.init();
-    const status = exchange(io, gpa, arena, .POST, try endpoint(arena, req.profile.baseUrl, "/chat/completions"), req.profile.apiKey, body, &out.writer, diag) catch |err|
+    const status = exchangeCompletion(.{ .io = io, .gpa = gpa, .arena = arena }, req, body, &out.writer, diag) catch |err|
         return out.failure(err, diag);
-    if (status.class() != .success) return apiError(arena, diag, status, out.list.items);
+    if (status.class() != .success) return apiError(arena, diag, status, if (req.report_endpoint_body) out.list.items else "");
     const Resp = struct { usage: ?EndpointUsage = null, choices: []const struct { message: struct { content: ?[]const u8 = null } } };
     const parsed = std.json.parseFromSliceLeaky(Resp, arena, out.list.items, .{ .ignore_unknown_fields = true }) catch
         return failFmt(arena, diag, "Parse error: unexpected response from the endpoint", .{});
     const content = if (parsed.choices.len > 0) parsed.choices[0].message.content orelse "" else "";
-    if (req.observer) |o| o.emit(.{ .stage = .complete, .stats = .{
-        .model = req.profile.model,
-        .backend = req.profile.name,
-        .requests = 1,
-        .promptTokens = if (parsed.usage) |usage| usage.prompt_tokens else null,
-        .generatedTokens = if (parsed.usage) |usage| usage.completion_tokens else null,
-    } });
+    reportEndpointUsage(req, parsed.usage);
     return stripReasoning(arena, content);
 }
 
 /// One completion on GhostPen's built-in model; `on_chunk` gets the visible deltas.
-fn localCompletion(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, req: Request, thinking: bool, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), []const u8) void, diag: *Diag) Error![]const u8 {
+fn localCompletion(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, options: ChannelOptions, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), []const u8) void) Error![]const u8 {
+    const res = try runLocal(false, .{ .io = io, .gpa = gpa, .arena = arena }, options, ctx, on_chunk);
+    return stripReasoning(arena, res.text);
+}
+
+fn runLocal(
+    comptime split_channels: bool,
+    resources: local_llm.Resources,
+    options: ChannelOptions,
+    ctx: anytype,
+    comptime on_chunk: fn (@TypeOf(ctx), if (split_channels) channels.Delta else []const u8) void,
+) Error!local_llm.Result {
+    const req = options.req;
+    const diag = options.diag;
     const text, const image: ?[]const u8 = switch (req.user) {
         .text => |t| .{ t, null },
         .image_with_text => |iw| .{ iw.text, iw.png },
     };
     const resolver = local_resolver orelse return fail(diag, "Built-in models aren't available in this build.");
-    const cfg = try resolver(arena, req.profile, diag);
+    const cfg = try resolver(resources.arena, req.profile, diag);
     var message: []const u8 = "";
-    const res = local_llm.chat(io, gpa, arena, cfg, .{
+    const chat = if (split_channels) local_llm.chatChannels else local_llm.chat;
+    const res = chat(resources.io, resources.gpa, resources.arena, .{ .cfg = cfg, .req = .{
         .system = req.system,
         .user = text,
         .temperature = req.profile.temperature,
-        .think = thinking,
+        .think = options.thinking,
         .max_tokens = max_tokens,
         .image = image,
         .observer = req.observer,
-    }, ctx, on_chunk, &message) catch |err| switch (err) {
+        .cancellation = req.cancellation,
+    }, .diag = &message }, ctx, on_chunk) catch |err| switch (err) {
         error.LocalFailed => return fail(diag, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
     if (res.cancelled) return fail(diag, "Cancelled.");
-    return stripReasoning(arena, res.text);
+    return res;
 }
 
 fn ignoreChunk(_: void, _: []const u8) void {}
-fn ignoreDelta(_: void, _: channels.Delta) void {}
 
 /// A non-streamed completion from the profile's endpoint or the built-in model.
 fn completion(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, req: Request, thinking: bool, diag: *Diag) Error![]const u8 {
-    if (req.profile.isLocal()) return localCompletion(io, gpa, arena, req, thinking, {}, ignoreChunk, diag);
+    if (req.profile.isLocal()) return localCompletion(io, gpa, arena, .{ .req = req, .thinking = thinking, .diag = diag }, {}, ignoreChunk);
     if (req.profile.isSystem()) return systemCompletion(arena, req, null, diag);
     return postCompletion(io, gpa, arena, req, thinking, diag);
 }
@@ -359,15 +385,21 @@ fn checked(out: []const u8, req: Request, diag: *Diag) Error![]const u8 {
 
 /// Streaming completion (SSE): `on_chunk(ctx, delta)` for each content delta.
 /// Returns the final text (reasoning blocks stripped).
+pub const StreamOptions = struct {
+    req: Request,
+    diag: *Diag,
+};
+
 pub fn completeStream(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    req: Request,
+    options: StreamOptions,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), []const u8) void,
-    diag: *Diag,
 ) Error![]const u8 {
+    const req = options.req;
+    const diag = options.diag;
     const Forward = struct {
         ctx: @TypeOf(ctx),
         observer: ?telemetry.Observer,
@@ -379,21 +411,27 @@ pub fn completeStream(
         }
     };
     var forward: Forward = .{ .ctx = ctx, .observer = if (req.profile.isLocal()) null else req.observer, .model = req.profile.model, .backend = req.profile.name };
-    return completeStreamChannels(io, gpa, arena, req, false, &forward, Forward.chunk, diag);
+    return completeStreamChannels(io, gpa, arena, .{ .req = req, .thinking = false, .diag = diag }, &forward, Forward.chunk);
 }
 
 /// Explicit exposed channels for readers. Other streaming callers receive
 /// only the answer through completeStream's adapter above, with thinking off.
+pub const ChannelOptions = struct {
+    req: Request,
+    thinking: bool,
+    diag: *Diag,
+};
+
 pub fn completeStreamChannels(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    req: Request,
-    thinking: bool,
+    options: ChannelOptions,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), channels.Delta) void,
-    diag: *Diag,
 ) Error![]const u8 {
+    const req = options.req;
+    const diag = options.diag;
     if (req.profile.isSystem()) {
         const Adapter = struct {
             fn text(c: *anyopaque, t: []const u8) void {
@@ -406,33 +444,22 @@ pub fn completeStreamChannels(
         return checked(std.mem.trim(u8, out, " \t\r\n"), req, diag);
     }
     if (req.profile.isLocal()) {
-        const resolver = local_resolver orelse return fail(diag, "Built-in models aren't available in this build.");
-        const cfg = try resolver(arena, req.profile, diag);
-        const text, const image: ?[]const u8 = switch (req.user) {
-            .text => |t| .{ t, null },
-            .image_with_text => |iw| .{ iw.text, iw.png },
-        };
-        var message: []const u8 = "";
-        const res = local_llm.chatChannels(io, gpa, arena, cfg, .{
-            .system = req.system,
-            .user = text,
-            .image = image,
-            .temperature = req.profile.temperature,
-            .think = thinking,
-            .max_tokens = max_tokens,
-            .observer = req.observer,
-        }, ctx, on_chunk, &message) catch |err| switch (err) {
-            error.LocalFailed => return fail(diag, message),
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        if (res.cancelled) return fail(diag, "Cancelled.");
+        const res = try runLocal(true, .{ .io = io, .gpa = gpa, .arena = arena }, options, ctx, on_chunk);
         return checked(std.mem.trim(u8, res.text, " \t\r\n"), req, diag);
     }
+    const callback_context = ctx;
+    return streamEndpoint(io, gpa, arena, options, .bind(&callback_context, on_chunk));
+}
+
+fn streamEndpoint(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, options: ChannelOptions, callback: DeltaCallback) Error![]const u8 {
+    const req = options.req;
+    const thinking = options.thinking;
+    const diag = options.diag;
     const body = try buildBody(arena, req, thinking, true);
     if (req.observer) |o| o.emit(.{ .stage = .waiting, .stats = .{ .model = req.profile.model, .backend = req.profile.name } });
-    var sink: SseSink(@TypeOf(ctx), on_chunk) = .{ .arena = arena, .ctx = ctx };
+    var sink: SseSink = .{ .arena = arena, .callback = callback };
     sink.init();
-    const status = exchange(io, gpa, arena, .POST, try endpoint(arena, req.profile.baseUrl, "/chat/completions"), req.profile.apiKey, body, &sink.writer, diag) catch |err| {
+    const status = exchangeCompletion(.{ .io = io, .gpa = gpa, .arena = arena }, req, body, &sink.writer, diag) catch |err| {
         sink.cancel() catch {};
         if (sink.normalized.failed) return fail(diag, channels.limit_message);
         if (sink.too_large) return fail(diag, too_large);
@@ -446,149 +473,148 @@ pub fn completeStreamChannels(
     if (sink.too_large) return fail(diag, too_large);
     if (status.class() != .success) return apiError(arena, diag, status, sink.raw.items);
 
-    if (req.observer) |o| o.emit(.{ .stage = .complete, .stats = .{
-        .model = req.profile.model,
-        .backend = req.profile.name,
-        .requests = 1,
-        .promptTokens = if (sink.usage) |usage| usage.prompt_tokens else null,
-        .generatedTokens = if (sink.usage) |usage| usage.completion_tokens else null,
-    } });
+    reportEndpointUsage(req, sink.usage);
 
     const out = std.mem.trim(u8, sink.normalized.answer.items, " \t\r\n");
     return checked(out, req, diag);
 }
 
+const DeltaCallback = struct {
+    context: ?*const anyopaque = null,
+    callback: ?*const fn (*const anyopaque, channels.Delta) void = null,
+
+    fn bind(context: anytype, comptime on_chunk: anytype) DeltaCallback {
+        const Adapter = struct {
+            fn call(ptr: *const anyopaque, delta: channels.Delta) void {
+                const value: @TypeOf(context) = @ptrCast(@alignCast(ptr));
+                on_chunk(value.*, delta);
+            }
+        };
+        return .{ .context = @ptrCast(context), .callback = Adapter.call };
+    }
+
+    fn emit(self: DeltaCallback, delta: channels.Delta) void {
+        if (self.callback) |callback| callback(self.context.?, delta);
+    }
+};
+
 /// A writer that parses `data:` lines of an SSE body as they arrive.
-fn SseSink(comptime Ctx: type, comptime on_chunk: fn (Ctx, channels.Delta) void) type {
-    return struct {
-        const Self = @This();
-        arena: std.mem.Allocator,
-        ctx: Ctx,
-        line: std.ArrayList(u8) = .empty,
-        normalized: channels.Stream = undefined,
-        structured: bool = false,
-        /// The start of the body, for error messages.
-        raw: std.ArrayList(u8) = .empty,
-        done: bool = false,
-        usage: ?EndpointUsage = null,
-        oom: bool = false,
-        /// A line or the whole body went past its cap.
-        too_large: bool = false,
-        /// Bytes of the body so far.
-        fed: usize = 0,
-        /// One byte: a reader streaming into the writer needs some buffer
-        /// (an empty one fails an assertion), and a larger one would hold
-        /// the deltas back until it fills. With one byte, each byte reaches
-        /// `drain` as soon as the next one arrives; the last byte of an SSE
-        /// event is its blank separator line, so no delta waits.
-        buf: [1]u8 = undefined,
-        writer: std.Io.Writer = undefined,
+const SseSink = struct {
+    const Self = @This();
+    arena: std.mem.Allocator,
+    callback: DeltaCallback = .{},
+    line: std.ArrayList(u8) = .empty,
+    normalized: channels.Stream = undefined,
+    structured: bool = false,
+    /// The start of the body, for error messages.
+    raw: std.ArrayList(u8) = .empty,
+    done: bool = false,
+    usage: ?EndpointUsage = null,
+    oom: bool = false,
+    /// A line or the whole body went past its cap.
+    too_large: bool = false,
+    /// Bytes of the body so far.
+    fed: usize = 0,
+    /// One byte: a reader streaming into the writer needs some buffer
+    /// (an empty one fails an assertion), and a larger one would hold
+    /// the deltas back until it fills. With one byte, each byte reaches
+    /// `drain` as soon as the next one arrives; the last byte of an SSE
+    /// event is its blank separator line, so no delta waits.
+    buf: [1]u8 = undefined,
+    writer: std.Io.Writer = undefined,
 
-        fn init(self: *Self) void {
-            self.normalized = channels.Stream.init(self.arena, null);
-            self.writer = .{ .buffer = &self.buf, .vtable = &.{ .drain = drain, .flush = flush } };
+    fn init(self: *Self) void {
+        self.normalized = channels.Stream.init(self.arena, null);
+        self.writer = .{ .buffer = &self.buf, .vtable = &.{ .drain = drain, .flush = flush } };
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *Self = @alignCast(@fieldParentPtr("writer", w));
+        self.feed(w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+    }
+
+    /// Buffered bytes first, then `data` (the Writer contract).
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Self = @alignCast(@fieldParentPtr("writer", w));
+        return @import("writer_drain.zig").forward(w, data, splat, self, Self.feed);
+    }
+
+    fn feed(self: *Self, bytes: []const u8) !void {
+        self.fed += bytes.len;
+        if (self.fed > max_response_bytes) {
+            self.too_large = true;
+            return error.TooLarge;
         }
-
-        fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
-            const self: *Self = @alignCast(@fieldParentPtr("writer", w));
-            self.feed(w.buffered()) catch return error.WriteFailed;
-            w.end = 0;
-        }
-
-        /// Buffered bytes first, then `data` (the Writer contract).
-        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *Self = @alignCast(@fieldParentPtr("writer", w));
-            self.feed(w.buffered()) catch return error.WriteFailed;
-            w.end = 0;
-            var n: usize = 0;
-            for (data[0 .. data.len - 1]) |d| {
-                self.feed(d) catch return error.WriteFailed;
-                n += d.len;
-            }
-            const last = data[data.len - 1];
-            for (0..splat) |_| {
-                self.feed(last) catch return error.WriteFailed;
-                n += last.len;
-            }
-            return n;
-        }
-
-        fn feed(self: *Self, bytes: []const u8) !void {
-            self.fed += bytes.len;
-            if (self.fed > max_response_bytes) {
-                self.too_large = true;
-                return error.TooLarge;
-            }
-            errdefer |err| if (err == error.OutOfMemory) {
-                self.oom = true;
-            };
-            if (self.raw.items.len < 1024) try self.raw.appendSlice(self.arena, bytes[0..@min(bytes.len, 1024 - self.raw.items.len)]);
-            for (bytes) |b| {
-                if (b != '\n') {
-                    if (self.line.items.len >= max_sse_line_bytes) {
-                        self.too_large = true;
-                        return error.TooLarge;
-                    }
-                    try self.line.append(self.arena, b);
-                    continue;
+        errdefer |err| if (err == error.OutOfMemory) {
+            self.oom = true;
+        };
+        if (self.raw.items.len < 1024) try self.raw.appendSlice(self.arena, bytes[0..@min(bytes.len, 1024 - self.raw.items.len)]);
+        for (bytes) |b| {
+            if (b != '\n') {
+                if (self.line.items.len >= max_sse_line_bytes) {
+                    self.too_large = true;
+                    return error.TooLarge;
                 }
-                try self.handleLine(std.mem.trim(u8, self.line.items, " \t\r"));
-                self.line.clearRetainingCapacity();
+                try self.line.append(self.arena, b);
+                continue;
             }
+            try self.handleLine(std.mem.trim(u8, self.line.items, " \t\r"));
+            self.line.clearRetainingCapacity();
         }
+    }
 
-        /// Everything written so far, including a last line without '\n'.
-        fn finish(self: *Self) !void {
-            errdefer |err| if (err == error.OutOfMemory) {
-                self.oom = true;
-            };
-            try self.writer.flush();
-            if (self.line.items.len > 0) {
-                try self.handleLine(std.mem.trim(u8, self.line.items, " \t\r"));
-                self.line.clearRetainingCapacity();
-            }
-            try self.normalized.finish(self.ctx, on_chunk);
+    /// Everything written so far, including a last line without '\n'.
+    fn finish(self: *Self) !void {
+        errdefer |err| if (err == error.OutOfMemory) {
+            self.oom = true;
+        };
+        try self.writer.flush();
+        if (self.line.items.len > 0) {
+            try self.handleLine(std.mem.trim(u8, self.line.items, " \t\r"));
+            self.line.clearRetainingCapacity();
         }
+        try self.normalized.finish(self.callback, DeltaCallback.emit);
+    }
 
-        fn cancel(self: *Self) !void {
-            errdefer |err| if (err == error.OutOfMemory) {
-                self.oom = true;
-            };
-            try self.writer.flush();
-            try self.normalized.cancel(self.ctx, on_chunk);
-        }
+    fn cancel(self: *Self) !void {
+        errdefer |err| if (err == error.OutOfMemory) {
+            self.oom = true;
+        };
+        try self.writer.flush();
+        try self.normalized.cancel(self.callback, DeltaCallback.emit);
+    }
 
-        fn handleLine(self: *Self, line: []const u8) !void {
-            if (self.done or !std.mem.startsWith(u8, line, "data:")) return;
-            const data = std.mem.trim(u8, line["data:".len..], " \t");
-            if (std.mem.eql(u8, data, "[DONE]")) {
-                self.done = true;
-                return;
-            }
-            if (data.len == 0) return;
-            const Chunk = struct { usage: ?EndpointUsage = null, choices: []const struct { delta: struct {
-                content: ?[]const u8 = null,
-                reasoning_content: ?[]const u8 = null,
-                reasoning: ?[]const u8 = null,
-            } = .{} } = &.{} };
-            const parsed = std.json.parseFromSliceLeaky(Chunk, self.arena, data, .{ .ignore_unknown_fields = true }) catch return;
-            if (parsed.usage) |usage| self.usage = usage;
-            if (parsed.choices.len == 0) return;
-            const delta = parsed.choices[0].delta;
-            if (delta.reasoning_content orelse delta.reasoning) |thought| {
-                self.structured = true;
-                try self.normalized.field(.{ .channel = .thinking, .text = thought }, self.ctx, on_chunk);
-            }
-            if (delta.content) |content| {
-                if (self.structured) {
-                    try self.normalized.field(.{ .channel = .answer, .text = content }, self.ctx, on_chunk);
-                } else {
-                    try self.normalized.feed(content, self.ctx, on_chunk);
-                }
+    fn handleLine(self: *Self, line: []const u8) !void {
+        if (self.done or !std.mem.startsWith(u8, line, "data:")) return;
+        const data = std.mem.trim(u8, line["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            self.done = true;
+            return;
+        }
+        if (data.len == 0) return;
+        const Chunk = struct { usage: ?EndpointUsage = null, choices: []const struct { delta: struct {
+            content: ?[]const u8 = null,
+            reasoning_content: ?[]const u8 = null,
+            reasoning: ?[]const u8 = null,
+        } = .{} } = &.{} };
+        const parsed = std.json.parseFromSliceLeaky(Chunk, self.arena, data, .{ .ignore_unknown_fields = true }) catch return;
+        if (parsed.usage) |usage| self.usage = usage;
+        if (parsed.choices.len == 0) return;
+        const delta = parsed.choices[0].delta;
+        if (delta.reasoning_content orelse delta.reasoning) |thought| {
+            self.structured = true;
+            try self.normalized.field(.{ .channel = .thinking, .text = thought }, self.callback, DeltaCallback.emit);
+        }
+        if (delta.content) |content| {
+            if (self.structured) {
+                try self.normalized.field(.{ .channel = .answer, .text = content }, self.callback, DeltaCallback.emit);
+            } else {
+                try self.normalized.feed(content, self.callback, DeltaCallback.emit);
             }
         }
-    };
-}
+    }
+};
 
 /// A writer collecting a response body into `arena`, failing past
 /// `max_response_bytes` (`over` tells that failure from the others).
@@ -606,19 +632,7 @@ const Capped = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *Capped = @alignCast(@fieldParentPtr("writer", w));
-        try self.put(w.buffered());
-        w.end = 0;
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try self.put(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| {
-            try self.put(last);
-            n += last.len;
-        }
-        return n;
+        return @import("writer_drain.zig").forward(w, data, splat, self, Capped.put);
     }
 
     fn put(self: *Capped, bytes: []const u8) std.Io.Writer.Error!void {
@@ -644,7 +658,7 @@ const Capped = struct {
 pub fn listModels(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, base_url: []const u8, api_key: []const u8, diag: *Diag) Error![]const []const u8 {
     var out: Capped = .{ .arena = arena };
     out.init();
-    const status = exchange(io, gpa, arena, .GET, try endpoint(arena, base_url, "/models"), api_key, null, &out.writer, diag) catch |err|
+    const status = exchange(io, gpa, arena, .{ .method = .GET, .url = try endpoint(arena, base_url, "/models"), .api_key = api_key, .body = null }, &out.writer, diag) catch |err|
         return out.failure(err, diag);
     if (status.class() != .success) return failFmt(arena, diag, "Models request returned {d} {s}", .{ @intFromEnum(status), status.phrase() orelse "" });
     const Resp = struct { data: []const struct { id: []const u8 } = &.{} };
@@ -785,7 +799,8 @@ test "SSE sink" {
         }
     };
     var c: Collect = .{};
-    var sink: SseSink(*Collect, Collect.chunk) = .{ .arena = arena.allocator(), .ctx = &c };
+    const collector = &c;
+    var sink: SseSink = .{ .arena = arena.allocator(), .callback = .bind(&collector, Collect.chunk) };
     sink.init();
     try sink.writer.writeAll("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"con");
     try sink.writer.writeAll("tent\":\"lo\"}}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"X\"}}]}\n");
@@ -804,7 +819,8 @@ test "SSE sink: streamed from a reader, deltas as they arrive" {
         }
     };
     var c: Collect = .{};
-    var sink: SseSink(*Collect, Collect.chunk) = .{ .arena = arena.allocator(), .ctx = &c };
+    const collector = &c;
+    var sink: SseSink = .{ .arena = arena.allocator(), .callback = .bind(&collector, Collect.chunk) };
     sink.init();
     // As the HTTP client does it (this asserted with an empty buffer).
     var r: std.Io.Reader = .fixed("data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n");
@@ -818,7 +834,7 @@ test "SSE sink: streamed from a reader, deltas as they arrive" {
 test "SSE sink and response collector refuse oversized answers" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var sink: SseSink(void, ignoreDelta) = .{ .arena = arena.allocator(), .ctx = {} };
+    var sink: SseSink = .{ .arena = arena.allocator() };
     sink.init();
     const chunk = try arena.allocator().alloc(u8, 64 * 1024);
     @memset(chunk, 'x');
@@ -861,7 +877,8 @@ test "SSE exposes structured reasoning and content, with literal answer tokens i
         "data: [DONE]\n\n";
     for (0..fixture.len + 1) |split| {
         var c: Collect = .{ .arena = arena.allocator() };
-        var sink: SseSink(*Collect, Collect.chunk) = .{ .arena = arena.allocator(), .ctx = &c };
+        const collector = &c;
+        var sink: SseSink = .{ .arena = arena.allocator(), .callback = .bind(&collector, Collect.chunk) };
         sink.init();
         try sink.feed(fixture[0..split]);
         try sink.feed(fixture[split..]);
@@ -876,7 +893,7 @@ test "SSE exposes structured reasoning and content, with literal answer tokens i
 test "SSE inline blocks are hidden before completion and output overflow stops delivery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var sink: SseSink(void, ignoreDelta) = .{ .arena = arena.allocator(), .ctx = {} };
+    var sink: SseSink = .{ .arena = arena.allocator() };
     sink.init();
     for ([_][]const u8{ "<thi", "nk>Analyze the request.", " Private reasoning", "</thi" }) |part| {
         const line = try std.fmt.allocPrint(arena.allocator(), "data: {{\"choices\":[{{\"delta\":{{\"content\":{f}}}}}]}}\n\n", .{std.json.fmt(part, .{})});

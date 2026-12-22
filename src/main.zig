@@ -14,8 +14,6 @@ const app = @import("oriel_app");
 const ai = @import("ai.zig");
 const settings_mod = @import("settings.zig");
 const store = @import("store.zig");
-const pdf = @import("pdf.zig");
-const image = @import("image.zig");
 const captions = @import("captions.zig");
 const dictation = @import("dictation.zig");
 const meetings = @import("meetings.zig");
@@ -23,10 +21,20 @@ const local_llm = @import("local_llm.zig");
 const tts = @import("tts.zig");
 const llm_models = @import("llm_models.zig");
 const llm_helper = @import("llm_helper.zig");
-const web_page = @import("web_page.zig");
 const updates = @import("updates.zig");
+const child_guard = @import("child_guard.zig");
 
 const App = oriel.App;
+const services = @import("app_services.zig");
+const service_events = @import("app_events.zig");
+const system = @import("app_system.zig");
+const actions = @import("app_actions.zig");
+const summaries = @import("app_summary.zig");
+const app_windows = @import("app_windows.zig");
+const windowFor = app_windows.windowFor;
+const showWindow = app_windows.showWindow;
+const triggerMenuFlow = actions.triggerMenuFlow;
+const probeInput = actions.probeInput;
 
 /// Logs go to stderr and to a file: `~/.local/share/<id>/app.log` (Linux),
 /// `%LOCALAPPDATA%\<id>\app.log` (Windows), `~/Library/Logs/<id>/app.log`
@@ -41,76 +49,8 @@ const gpa = std.heap.smp_allocator;
 pub var io: std.Io = undefined;
 pub var shared: store.Shared = .init(gpa);
 
-/// One app window ("main") with every page in its sidebar, instead of a
-/// window per page (`interfaceMode`; always on Android). Chosen before
-/// `oriel.main`, from the settings: it picks the main window's options.
-pub var single_window = builtin.abi.isAndroid();
-/// In single-window mode, captions and dictation keep their own floating
-/// windows when these are on (`captions.float`, `dictation.float`).
-var float_captions = true;
-var float_dictation = true;
-/// The page the app window last went to (single-window mode), for a page
-/// that loads after the `ghostpen://navigate` went out.
-var current_route: []const u8 = "/actions";
-
-/// What the menu works on (the clipboard after the trigger's copy), and what
-/// the clipboard held before (restored after pasting). Owned by `gpa`.
-const Content = union(enum) {
-    empty,
-    text: []u8,
-    image: []u8, // PNG
-
-    fn deinit(self: Content) void {
-        switch (self) {
-            .empty => {},
-            .text, .image => |b| gpa.free(b),
-        }
-    }
-};
-
-var state_mutex: std.Io.Mutex = .init;
-var current_input: Content = .empty;
-var snapshot: Content = .empty;
-
-fn replace(slot: *Content, new: Content) void {
-    state_mutex.lockUncancelable(io);
-    defer state_mutex.unlock(io);
-    slot.deinit();
-    slot.* = new;
-}
-
 /// One AI operation at a time (the Tauri app's busy guard).
 pub var busy: std.atomic.Value(bool) = .init(false);
-
-fn acquireBusy() !void {
-    if (busy.swap(true, .acq_rel)) return oriel.ipc.fail("Another action is still running.", .{});
-}
-
-/// Synthetic copy/paste works here (probed once at startup, off the UI
-/// thread); without it GhostPen runs in manual-copy mode.
-var input_available: std.atomic.Value(bool) = .init(false);
-var input_probed: std.atomic.Value(bool) = .init(false);
-
-fn useSynthetic(s: Settings) bool {
-    return input_available.load(.acquire) or s.forceSynthetic;
-}
-
-/// Wait (briefly) for the startup probe: a `--trigger` at launch must not
-/// fall into manual mode just because the probe hasn't finished.
-fn waitForInputProbe() void {
-    var waited: u32 = 0;
-    while (!input_probed.load(.acquire) and waited < 2000) : (waited += 20) {
-        io.sleep(.fromMilliseconds(20), .awake) catch return;
-    }
-}
-
-fn sessionName() []const u8 {
-    return switch (builtin.os.tag) {
-        .windows => "windows",
-        .macos => "macos",
-        else => if (std.c.getenv("WAYLAND_DISPLAY") != null) "wayland" else "x11",
-    };
-}
 
 // ---- types sent to the page (the Tauri DTOs) --------------------------------------------
 
@@ -126,85 +66,7 @@ const Status = struct {
     hotkeys_unavailable: bool,
 };
 
-/// `{kind: "empty"} | {kind: "text", text} | {kind: "image", preview, width, height}`.
-const SelectionInfo = struct {
-    kind: []const u8,
-    text: ?[]const u8 = null,
-    preview: ?[]const u8 = null,
-    width: ?u32 = null,
-    height: ?u32 = null,
-
-    pub fn jsonStringify(self: SelectionInfo, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("kind");
-        try jw.write(self.kind);
-        if (self.text) |t| {
-            try jw.objectField("text");
-            try jw.write(t);
-        }
-        if (self.preview) |p| {
-            try jw.objectField("preview");
-            try jw.write(p);
-            try jw.objectField("width");
-            try jw.write(self.width orelse 0);
-            try jw.objectField("height");
-            try jw.write(self.height orelse 0);
-        }
-        try jw.endObject();
-    }
-};
-
-const ProcessResult = struct {
-    output: []const u8,
-    pasted: bool,
-    manual: bool,
-    /// Shown in the menu instead of pasted (Shift+action, or Settings).
-    shown: bool = false,
-};
-
-pub const Events = struct {
-    @"ghostpen://show": struct {},
-    /// Single-window mode: the app window goes to this page ("/settings", …).
-    @"ghostpen://navigate": []const u8,
-    @"ghostpen://chunk": []const u8,
-    @"ghostpen://done": []const u8,
-    @"ghostpen://error": []const u8,
-    @"ghostpen://captions-show": struct {},
-    /// A captions session started (any way): the overlay starts empty.
-    @"ghostpen://captions-started": struct {},
-    /// `speaker`: "me" for the microphone in meeting mode, else "".
-    @"ghostpen://caption": struct { text: []const u8, translated: bool, speaker: []const u8 = "", name: []const u8 = "" },
-    @"ghostpen://caption-error": []const u8,
-    /// ~10 Hz audio level (0..1) while captions listen: the overlay's meter.
-    @"ghostpen://caption-level": f32,
-    /// `message`: an error that kept the dictated text ("" otherwise).
-    @"ghostpen://dictation": struct { text: []const u8, state: []const u8, message: []const u8 = "" },
-    @"ghostpen://dictation-level": f32,
-    @"ghostpen://dictation-show": struct {},
-    /// What a menu action is doing (to the menu): loading the built-in
-    /// model, reading the text, writing (tokens so far), or waiting for a
-    /// connected service.
-    @"ghostpen://ai-progress": AiProgress,
-    /// Local model downloads (to the Settings window).
-    @"ghostpen://llm-download": llm_models.Progress,
-    /// Speech (whisper) model downloads (Settings).
-    @"ghostpen://whisper-download": llm_models.Progress,
-    /// The built-in voice (oriel.tts): download progress, and what the
-    /// reading is doing (oriel.tts's phases plus GhostPen's "downloading").
-    @"tts:download": @FieldType(oriel.tts.Events, "tts:download"),
-    @"tts:state": @FieldType(oriel.tts.Events, "tts:state"),
-    /// Update download progress (Settings).
-    @"ghostpen://update-progress": updates.Progress,
-    /// The summarize-link flow's state (to the Summary window); the
-    /// accumulating markdown travels in summary-chunk.
-    @"ghostpen://summary-status": struct { state: []const u8, title: []const u8, chars: usize, message: []const u8, thinking_requested: bool, revision: u64 },
-    @"ghostpen://summary-chunk": struct { channel: ai.channels.Channel, text: []const u8, revision: u64 },
-    /// A meeting's save pipeline (src/meetings.zig): its state and progress
-    /// (0–1 within the state); `message` an error or a note.
-    @"ghostpen://meeting": struct { id: []const u8, state: []const u8, progress: f64, message: []const u8 },
-    @"ghostpen://meeting-answer": struct { id: []const u8, prompt: []const u8, text: []const u8, reset: bool },
-    @"ghostpen://meeting-chat-progress": meetings.ChatStatus,
-};
+pub const Events = service_events.Events;
 
 /// The typed emitter for `Events` (any thread).
 pub const events = App.events(Events);
@@ -229,11 +91,7 @@ pub fn llmDirs(arena: std.mem.Allocator) !llm_models.Dirs {
 fn resolveLocal(arena: std.mem.Allocator, profile: settings_mod.Profile, diag: *ai.Diag) ai.Error!local_llm.Config {
     const s = shared.get(io, arena) catch Settings{};
     const d = llmDirs(arena) catch return error.OutOfMemory;
-    const model = if (profile.model.len > 0) profile.model else llm_models.default_id;
-    const path = llm_models.resolve(io, arena, d, model) orelse {
-        diag.message = std.fmt.allocPrint(arena, "The model \"{s}\" isn't downloaded: download it in Settings → Built-in models.", .{model}) catch return error.OutOfMemory;
-        return error.AiFailed;
-    };
+    const path = try @import("local_model_path.zig").require(io, arena, d, profile.model, ": download it in Settings → Built-in models.", diag);
     const exe = self_exe orelse {
         diag.message = "Can't find GhostPen's executable to start the built-in model.";
         return error.AiFailed;
@@ -283,524 +141,6 @@ fn serviceCtx(s: Settings, cfg: local_llm.Config) local_llm.Config {
 pub fn builtinConfigForModel(arena: std.mem.Allocator, model: []const u8, diag: *ai.Diag) ai.Error!local_llm.Config {
     const s = shared.get(io, arena) catch Settings{};
     return serviceCtx(s, try resolveLocal(arena, .{ .id = "model-service", .name = "Model service", .provider = "local", .model = model }, diag));
-}
-
-/// A local model setting for display: the catalog name, or the file's name.
-fn localModelName(model: []const u8) []const u8 {
-    if (llm_models.find(model)) |e| return e.name;
-    const base = std.fs.path.basename(if (std.mem.startsWith(u8, model, "file:")) model["file:".len..] else model);
-    return if (std.ascii.endsWithIgnoreCase(base, ".gguf")) base[0 .. base.len - ".gguf".len] else base;
-}
-
-// ---- the link summarizer ---------------------------------------------------------------
-
-/// The "Summarize link" flow (src/web_page.zig): what gets reported to the
-/// summary window. `markdown` is everything streamed so far — a page that
-/// (re)opens mid-flow reads it here instead of the events it missed.
-pub const SummaryState = struct {
-    /// "fetching", "reading", "writing", "ready" or "error".
-    state: []const u8 = "",
-    /// The link (before fetching) or the page's title (after).
-    title: []const u8 = "",
-    /// The page's readable size: what the summary works from.
-    chars: usize = 0,
-    /// The failure's phrase (state "error").
-    message: []const u8 = "",
-    markdown: []const u8 = "",
-    thinking: []const u8 = "",
-    /// Captured when this run starts; a display toggle cannot change it mid-run.
-    thinking_requested: bool = false,
-    revision: u64 = 0,
-    /// The page's readable text, for the read-aloud control (trimmed at a
-    /// sane limit; "" when the summary came from beyond a page — empty only
-    /// while no page was read).
-    page_text: []const u8 = "",
-};
-
-var summary_mutex: std.Io.Mutex = .init;
-var link_summary: SummaryState = .{};
-var summary_markdown: std.ArrayList(u8) = .empty;
-var summary_thinking: std.ArrayList(u8) = .empty;
-var summary_page_text: []u8 = &.{};
-/// `link_summary.title` and `.message` live here (owned by `gpa`): the
-/// callers' strings belong to a request's arena, which is gone by the time
-/// another request reads the state. `state` is always a literal.
-var summary_title: []u8 = &.{};
-var summary_message: []u8 = &.{};
-
-/// Replace the state, copying `title` and `message`. With `summary_mutex` held.
-fn summaryStoreLocked(state: []const u8, title: []const u8, chars: usize, message: []const u8) void {
-    const t: []u8 = gpa.dupe(u8, title) catch |err| blk: {
-        log.warn("summary: title not kept ({s})", .{@errorName(err)});
-        break :blk &.{};
-    };
-    const m: []u8 = gpa.dupe(u8, message) catch |err| blk: {
-        log.warn("summary: message not kept ({s})", .{@errorName(err)});
-        break :blk &.{};
-    };
-    gpa.free(summary_title);
-    gpa.free(summary_message);
-    summary_title = t;
-    summary_message = m;
-    link_summary = .{ .state = state, .title = t, .chars = chars, .message = m, .markdown = summary_markdown.items, .thinking = summary_thinking.items, .thinking_requested = link_summary.thinking_requested, .revision = link_summary.revision + 1 };
-}
-
-fn summarySet(state: []const u8, title: []const u8, chars: usize, message: []const u8) void {
-    summary_mutex.lockUncancelable(io);
-    defer summary_mutex.unlock(io);
-    summaryStoreLocked(state, title, chars, message);
-    // The live update: the accumulating markdown travels separately.
-    events.emitTo(windowFor("summary"), .@"ghostpen://summary-status", .{
-        .state = link_summary.state,
-        .title = link_summary.title,
-        .chars = link_summary.chars,
-        .message = link_summary.message,
-        .thinking_requested = link_summary.thinking_requested,
-        .revision = link_summary.revision,
-    }) catch {};
-}
-
-// ---- AI helpers ------------------------------------------------------------------------
-
-fn parseLevel(level: ?[]const u8) ai.Level {
-    return std.meta.stringToEnum(ai.Level, level orelse "balanced") orelse .balanced;
-}
-
-const Resolved = struct { system: []const u8, profile: settings_mod.Profile };
-
-/// System prompt and profile for an action id (built-in or custom).
-fn resolveAction(arena: std.mem.Allocator, s: Settings, action: []const u8, lang: ?[]const u8, level: ai.Level) !Resolved {
-    var profile = s.activeProfile();
-    if (try ai.builtinPrompt(arena, action, lang, level)) |p| return .{ .system = p, .profile = profile };
-    for (s.customActions) |c| if (std.mem.eql(u8, c.id, action)) {
-        if (c.model.len > 0) profile.model = c.model;
-        return .{ .system = c.prompt, .profile = profile };
-    };
-    return oriel.ipc.fail("Unknown action: {s}", .{action});
-}
-
-pub const AiProgress = struct {
-    /// "loading" (the built-in model into memory), "reading" (the prompt),
-    /// "writing" (the answer) or "waiting" (a connected service).
-    stage: []const u8,
-    model: []const u8,
-    tokens: u32 = 0,
-    tok_s: f32 = 0,
-};
-
-/// Emit the first ai-progress event for a request about to run, so the menu
-/// leaves "Starting…" at once, and return the model name to report. A
-/// connected service is one request ("waiting"); the built-in model streams,
-/// so it reads "loading" until it's in memory, then "reading".
-fn emitFirstProgress(profile: settings_mod.Profile) []const u8 {
-    const local = profile.isLocal();
-    const model = if (local) localModelName(profile.model) else profile.name;
-    const first: []const u8 = if (!local) "waiting" else if (local_llm.loaded()) "reading" else "loading";
-    events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = first, .model = model }) catch {};
-    return model;
-}
-
-/// A menu action's completion, telling the menu how it goes
-/// (ghostpen://ai-progress). The built-in model streams, so the tokens are
-/// counted as they come; a connected service is one request.
-fn completeWithProgress(arena: std.mem.Allocator, req: ai.Request) ![]const u8 {
-    const local = req.profile.isLocal();
-    const model = emitFirstProgress(req.profile);
-    if (!local) return complete(arena, req);
-
-    const Counter = struct {
-        model: []const u8,
-        start: std.Io.Timestamp,
-        first_token: ?std.Io.Timestamp = null,
-        tokens: u32 = 0,
-        last_ms: i64 = -1000,
-
-        fn chunk(c: *@This(), _: []const u8) void {
-            const now = std.Io.Clock.awake.now(io);
-            if (c.first_token == null) c.first_token = now;
-            c.tokens += 1;
-            const ms = c.start.durationTo(now).toMilliseconds();
-            if (ms - c.last_ms < 120) return; // a few updates a second
-            c.last_ms = ms;
-            const writing_ms = c.first_token.?.durationTo(now).toMilliseconds();
-            const tok_s: f32 = if (writing_ms > 0) @as(f32, @floatFromInt(c.tokens)) * 1000 / @as(f32, @floatFromInt(writing_ms)) else 0;
-            events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = "writing", .model = c.model, .tokens = c.tokens, .tok_s = tok_s }) catch {};
-        }
-    };
-    var counter: Counter = .{ .model = model, .start = std.Io.Clock.awake.now(io) };
-    var diag: ai.Diag = .{};
-    const out = ai.completeStream(io, gpa, arena, req, &counter, Counter.chunk, &diag) catch |err| {
-        log.warn("AI request ({s} {s}) failed: {s}", .{ req.profile.name, req.profile.model, if (err == error.AiFailed) diag.message else @errorName(err) });
-        return switch (err) {
-            error.AiFailed => oriel.ipc.fail("{s}", .{diag.message}),
-            else => err,
-        };
-    };
-    const ms = counter.start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    log.info("AI request ({s} {s}): {d} chars in {d} ms", .{ req.profile.name, req.profile.model, out.len, ms });
-    if (std.mem.trim(u8, out, " \t\r\n").len == 0) log.warn("AI request returned only whitespace", .{});
-    return out;
-}
-
-fn complete(arena: std.mem.Allocator, req: ai.Request) ![]const u8 {
-    var diag: ai.Diag = .{};
-    const start = std.Io.Clock.awake.now(io);
-    const out = ai.complete(io, gpa, arena, req, &diag) catch |err| {
-        log.warn("AI request ({s} {s}) failed: {s}", .{ req.profile.name, req.profile.model, if (err == error.AiFailed) diag.message else @errorName(err) });
-        return switch (err) {
-            error.AiFailed => oriel.ipc.fail("{s}", .{diag.message}),
-            else => err,
-        };
-    };
-    const ms = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    log.info("AI request ({s} {s}): {d} chars in {d} ms", .{ req.profile.name, req.profile.model, out.len, ms });
-    if (std.mem.trim(u8, out, " \t\r\n").len == 0) log.warn("AI request returned only whitespace", .{});
-    return out;
-}
-
-/// AI translation for captions (runs on the captions worker).
-pub fn translateText(arena: std.mem.Allocator, text: []const u8, target: []const u8) ![]const u8 {
-    const s = try shared.get(io, arena);
-    const system = (try ai.builtinPrompt(arena, "translate", target, .balanced)).?;
-    var diag: ai.Diag = .{};
-    return ai.complete(io, gpa, arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } }, &diag);
-}
-
-/// The built-in proofread prompt, for dictation.
-pub fn proofread(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const s = try shared.get(io, arena);
-    const system = (try ai.builtinPrompt(arena, "proofread", null, .balanced)).?;
-    var diag: ai.Diag = .{};
-    return ai.complete(io, gpa, arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } }, &diag);
-}
-
-/// Dictation's delivery: `output` on the clipboard, `label`'s window hidden
-/// (focus goes back to the app underneath), pasted there, and the previous
-/// clipboard back after the restore delay. False when synthetic input isn't
-/// available: the text then stays on the clipboard.
-pub fn pasteFromWindow(label: []const u8, output: []const u8, s: Settings) !bool {
-    const prev = readClipboard();
-    oriel.clipboard.writeText(output) catch |err| {
-        prev.deinit();
-        return err;
-    };
-    if (!useSynthetic(s)) {
-        prev.deinit();
-        return false;
-    }
-    const Hide = struct {
-        fn run(l: []const u8) void {
-            if (App.getWindow(l)) |w| w.hide();
-        }
-    };
-    App.runOnMain(label, Hide.run);
-    io.sleep(.fromMilliseconds(150), .awake) catch {};
-    if (!oriel.input.available) return false;
-    oriel.input.paste() catch |err| {
-        log.warn("dictation: paste failed ({s}); the text is on the clipboard", .{@errorName(err)});
-        prev.deinit();
-        return false;
-    };
-    log.info("dictation: {d} chars pasted; the previous clipboard comes back in {d} ms", .{ output.len, s.restoreDelayMs });
-    const t = std.Thread.spawn(.{}, restoreSnapshot, .{ prev, s.restoreDelayMs }) catch {
-        prev.deinit();
-        return true;
-    };
-    t.detach();
-    return true;
-}
-
-/// The result stays in the menu (with Copy): nothing pasted, the clipboard
-/// untouched, e.g. for text selected in something read-only.
-fn showResult(output: []const u8) ProcessResult {
-    log.info("deliver: {d} chars shown in the menu", .{output.len});
-    return .{ .output = output, .pasted = false, .manual = false, .shown = true };
-}
-
-/// Put the result on the clipboard, paste it into the app underneath (hide
-/// the menu first so it gets the keystroke), then restore what the
-/// clipboard held before.
-fn deliver(output: []const u8, s: Settings) !ProcessResult {
-    oriel.clipboard.writeText(output) catch |err| {
-        log.warn("deliver: writing the clipboard failed: {s}", .{@errorName(err)});
-        return oriel.ipc.fail("Could not write the clipboard ({s}).", .{@errorName(err)});
-    };
-    // Android has no synthetic input: the result is copied (and shown).
-    if (!oriel.input.available or !useSynthetic(s)) {
-        log.info("deliver: {d} chars on the clipboard (manual mode: paste with Ctrl+V)", .{output.len});
-        return .{ .output = output, .pasted = false, .manual = true };
-    }
-
-    App.runOnMain({}, struct {
-        fn hide(_: void) void {
-            if (App.getWindow("main")) |w| w.hide();
-        }
-    }.hide);
-    io.sleep(.fromMilliseconds(150), .awake) catch {};
-    oriel.input.paste() catch |err| {
-        log.warn("paste failed ({s}); the result is on the clipboard", .{@errorName(err)});
-        return .{ .output = output, .pasted = false, .manual = true };
-    };
-    log.info("deliver: {d} chars on the clipboard, Ctrl+V sent; the previous clipboard comes back in {d} ms", .{ output.len, s.restoreDelayMs });
-
-    // Restore after the target app has read the clipboard. The snapshot is
-    // taken now: a new trigger during the delay must not replace it.
-    state_mutex.lockUncancelable(io);
-    const snap = snapshot;
-    snapshot = .empty;
-    state_mutex.unlock(io);
-    const t = std.Thread.spawn(.{}, restoreSnapshot, .{ snap, s.restoreDelayMs }) catch {
-        snap.deinit();
-        return .{ .output = output, .pasted = true, .manual = false };
-    };
-    t.detach();
-    return .{ .output = output, .pasted = true, .manual = false };
-}
-
-fn restoreSnapshot(snap: Content, delay_ms: u64) void {
-    defer snap.deinit();
-    io.sleep(.fromMilliseconds(@intCast(@min(delay_ms, 60_000))), .awake) catch {};
-    log.info("deliver: previous clipboard restored ({s})", .{@tagName(snap)});
-    switch (snap) {
-        .empty => {},
-        .text => |t| oriel.clipboard.writeText(t) catch |err| log.warn("restore clipboard: {s}", .{@errorName(err)}),
-        .image => |png| oriel.clipboard.writeImage(png) catch |err| log.warn("restore clipboard image: {s}", .{@errorName(err)}),
-    }
-}
-
-// ---- the trigger (hotkey / tray / --trigger) -------------------------------------------
-
-/// Snapshot the clipboard, copy the selection, then show the menu. Runs on
-/// its own thread: clipboard reads and the copy delay must not block the UI.
-fn triggerMenuFlow() void {
-    const t = std.Thread.spawn(.{}, triggerWorker, .{}) catch |err| {
-        log.err("trigger: {s}", .{@errorName(err)});
-        return;
-    };
-    t.detach();
-}
-
-fn triggerWorker() void {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const s = shared.get(io, arena_state.allocator()) catch Settings{};
-    waitForInputProbe();
-
-    if (useSynthetic(s)) {
-        replace(&snapshot, readClipboard());
-        if (oriel.input.available) oriel.input.copy() catch |err| log.warn("synthetic copy failed: {s}", .{@errorName(err)});
-        io.sleep(.fromMilliseconds(80), .awake) catch {};
-    } else {
-        replace(&snapshot, .empty);
-    }
-    replace(&current_input, .empty);
-
-    App.runOnMain({}, struct {
-        fn show(_: void) void {
-            showWindow("main", true);
-            events.emitTo("main", .@"ghostpen://show", .{}) catch {};
-        }
-    }.show);
-}
-
-/// The clipboard now: text when there is some, else an image; empty when
-/// neither (read errors are ignored: the trigger's snapshot is best effort).
-fn readClipboard() Content {
-    return readClipboardChecked() catch .empty;
-}
-
-/// Like `readClipboard`, but an error when the clipboard can't be read at all.
-fn readClipboardChecked() !Content {
-    var text_err: ?anyerror = null;
-    if (oriel.clipboard.readText(gpa)) |text| {
-        // An image offered as text (an X11 owner that serves its data for any
-        // target, e.g. xclip) arrives as binary: that's not text.
-        if (std.mem.trim(u8, text, " \t\r\n").len > 0 and isText(text)) return .{ .text = text };
-        gpa.free(text);
-    } else |err| text_err = err;
-    if (oriel.clipboard.readImage(gpa)) |maybe| {
-        if (maybe) |png| return .{ .image = png };
-    } else |err| if (text_err != null) return err;
-    return .empty;
-}
-
-/// Valid UTF-8 without control characters other than tab and line breaks
-/// (binary data that GTK turned into "text" keeps its control bytes).
-fn isText(bytes: []const u8) bool {
-    if (!std.unicode.utf8ValidateSlice(bytes)) return false;
-    for (bytes) |c| switch (c) {
-        '\t', '\n', '\r' => {},
-        0...8, 11, 12, 14...31, 127 => return false,
-        else => {},
-    };
-    return true;
-}
-
-test isText {
-    try std.testing.expect(isText("teh quick brown fox"));
-    try std.testing.expect(isText("año · 日本"));
-    try std.testing.expect(!isText("\x89PNG\r\n\x1a\n"));
-    try std.testing.expect(!isText("a\x00b"));
-    // What GTK makes of a PNG served as text.
-    try std.testing.expect(!isText("\\89PNG\r\n\x1a\n"));
-    try std.testing.expect(isText("line one\r\n\tindented"));
-}
-
-const SystemInfo = struct {
-    version: []const u8,
-    oriel: []const u8,
-    os: []const u8,
-    os_version: []const u8 = "",
-    /// The phone's maker and model (Android).
-    device: []const u8 = "",
-    arch: []const u8,
-    abi: []const u8,
-    build: []const u8,
-    cpus: u32,
-    memory_mb: u64 = 0,
-    /// The backend ggml found ("Vulkan", "CUDA", "Metal", "OpenCL") or "CPU".
-    gpu: []const u8 = "",
-    layout: []const u8,
-    session: []const u8,
-    system_ai: bool,
-    system_voice: bool,
-    speech_recognition: bool,
-};
-
-/// MemTotal from /proc/meminfo, in MB (0 when unreadable).
-fn memTotalMb(arena: std.mem.Allocator) u64 {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, "/proc/meminfo", arena, .limited(64 * 1024)) catch return 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "MemTotal:")) continue;
-        var words = std.mem.tokenizeScalar(u8, line["MemTotal:".len..], ' ');
-        const kb = std.fmt.parseInt(u64, words.next() orelse return 0, 10) catch return 0;
-        return kb / 1024;
-    }
-    return 0;
-}
-
-extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
-
-/// An Android system property ("" when unset).
-fn systemProperty(arena: std.mem.Allocator, comptime name: [:0]const u8) []const u8 {
-    if (comptime !builtin.abi.isAndroid()) return "";
-    var buf: [92]u8 = undefined; // PROP_VALUE_MAX
-    const n = __system_property_get(name, &buf);
-    if (n <= 0) return "";
-    return arena.dupe(u8, buf[0..@intCast(n)]) catch "";
-}
-
-// ---- the device's own model (oriel.system_ai: Gemini Nano on Android) --------------------
-
-/// The streamed reply's destination, for oriel.system_ai's token callback
-/// (it has no context; it also runs one generate at a time).
-var system_sink: ?ai.TextSink = null;
-var system_busy: std.atomic.Value(bool) = .init(false);
-
-fn systemToken(text: []const u8) void {
-    if (system_sink) |s| s.on_text(s.ctx, text);
-}
-
-fn systemGenerate(arena: std.mem.Allocator, req: ai.SystemRequest, sink: ?ai.TextSink, diag: *ai.Diag) ai.Error![]const u8 {
-    if (comptime !oriel.system_ai.available) unreachable;
-    if (system_busy.swap(true, .acq_rel)) {
-        diag.message = "The on-device model is busy with another request.";
-        return error.AiFailed;
-    }
-    defer system_busy.store(false, .release);
-    system_sink = sink;
-    defer system_sink = null;
-    var one: [1]oriel.system_ai.Image = undefined;
-    const images: []const oriel.system_ai.Image = if (req.png) |png| blk: {
-        one[0] = .{ .bytes = png, .mime = "image/png" };
-        break :blk &one;
-    } else &.{};
-    return oriel.system_ai.generate(arena, .{
-        .system = req.system,
-        .prompt = req.prompt,
-        .images = images,
-        .temperature = @floatCast(req.temperature),
-        .max_tokens = req.max_tokens,
-    }, if (sink != null) &systemToken else null) catch |err| {
-        const st = oriel.system_ai.status();
-        diag.message = switch (err) {
-            error.Unavailable => std.fmt.allocPrint(arena, "This device has no on-device model ({s}).", .{st.reason()}) catch "This device has no on-device model.",
-            error.NotReady => "The on-device model isn't downloaded yet: Settings → AI profile → Download.",
-            error.Busy => "The on-device model is busy with another request.",
-            error.Cancelled => "Cancelled.",
-            error.Timeout => "The on-device model took too long.",
-            error.TooLarge => "Too much text for the on-device model.",
-            else => std.fmt.allocPrint(arena, "The on-device model failed: {s}", .{oriel.system_ai.lastError()}) catch "The on-device model failed.",
-        };
-        return error.AiFailed;
-    };
-}
-
-/// The microphone permission, asked for when it can be (Android, macOS) and
-/// waited on (a worker thread: the system dialog takes as long as the user).
-/// Captions, meetings and dictation all need it: Android's playback capture too.
-pub fn ensureMicrophone() !void {
-    switch (oriel.permissions.status(.microphone)) {
-        .granted => return,
-        .denied => return oriel.ipc.fail("GhostPen isn't allowed to use the microphone: allow it in the system settings (Apps → GhostPen → Permissions).", .{}),
-        .prompt, .unknown => {},
-    }
-    if (oriel.permissions.request(.microphone) == .granted) return;
-    var waited: u32 = 0;
-    while (waited < 120_000) : (waited += 100) {
-        io.sleep(.fromMilliseconds(100), .awake) catch break;
-        switch (oriel.permissions.status(.microphone)) {
-            .granted => return,
-            .denied => return oriel.ipc.fail("GhostPen needs the microphone for this: allow it when asked, or in the system settings.", .{}),
-            .prompt, .unknown => {},
-        }
-    }
-    return oriel.ipc.fail("No answer about the microphone permission.", .{});
-}
-
-/// The window that shows `label`'s page: its own, or in single-window mode
-/// the app window ("main"), except for captions and dictation set to float.
-pub fn windowFor(label: []const u8) []const u8 {
-    if (!single_window) return label;
-    const eql = std.mem.eql;
-    if (eql(u8, label, "captions") and float_captions) return label;
-    if (eql(u8, label, "dictation") and float_dictation) return label;
-    return "main";
-}
-
-/// The app window's route for `label`'s page (`#/<route>` in App.tsx).
-fn routeFor(label: []const u8) []const u8 {
-    const routes = [_]struct { []const u8, []const u8 }{
-        .{ "main", "/actions" },        .{ "settings", "/settings" }, .{ "playground", "/playground" },
-        .{ "meetings", "/meetings" },   .{ "summary", "/summary" },   .{ "captions", "/captions" },
-        .{ "dictation", "/dictation" },
-    };
-    for (routes) |r| if (std.mem.eql(u8, r[0], label)) return r[1];
-    return "/actions";
-}
-
-/// Show (and focus) a window by label, centering the menu. In single-window
-/// mode a page shows in the app window, which goes to it (main thread).
-pub fn showWindow(label: []const u8, center: bool) void {
-    const target = windowFor(label);
-    const w = App.ensureWindow(target) catch |err| return log.err("window {s}: {s}", .{ target, @errorName(err) });
-    const in_app = single_window and std.mem.eql(u8, target, "main");
-    if (center and !in_app) w.center();
-    w.show();
-    w.focus();
-    if (in_app) {
-        current_route = routeFor(label);
-        events.emitTo("main", .@"ghostpen://navigate", current_route) catch {};
-    }
-}
-
-/// The page's message for an image `image.fitWithin` refused or could not read.
-fn imageFail(err: anyerror) error{CommandFailed} {
-    return switch (err) {
-        error.ImageTooLarge => oriel.ipc.fail("The image is too large (over {d} megapixels).", .{image.max_pixels / 1_000_000}),
-        else => oriel.ipc.fail("Could not read the image ({s}).", .{@errorName(err)}),
-    };
 }
 
 // ---- commands ----------------------------------------------------------------------------
@@ -854,92 +194,25 @@ pub const Commands = struct {
         };
     }
 
-    /// The clipboard's text, when there is any (the summary window's link
-    /// box prefills from it: the URL is usually just copied).
-    pub fn clipboard_text(arena: std.mem.Allocator) ![]const u8 {
-        const t = oriel.clipboard.readText(gpa) catch return "";
-        defer gpa.free(t);
-        return arena.dupe(u8, t);
-    }
+    pub const clipboard_text = actions.clipboard_text;
 
     pub fn get_status(arena: std.mem.Allocator) !Status {
         const s = try shared.get(io, arena);
         const p = s.activeProfile();
         return .{
-            .session = sessionName(),
+            .session = system.sessionName(),
             .clipboard_backend = "oriel",
-            .input_available = input_available.load(.acquire),
-            .manual_mode = !useSynthetic(s),
+            .input_available = actions.inputAvailable(),
+            .manual_mode = !actions.useSynthetic(s),
             .active_profile = p.name,
-            .active_model = if (p.isLocal()) localModelName(p.model) else p.model,
+            .active_model = if (p.isLocal()) actions.localModelName(p.model) else p.model,
             .hotkeys_unavailable = hotkeys_unavailable.load(.acquire),
         };
     }
 
-    /// The clipboard (after the trigger's copy): text first, then an image.
-    pub fn get_selection(arena: std.mem.Allocator) !SelectionInfo {
-        const content = readClipboardChecked() catch |err| return oriel.ipc.fail("Could not read the clipboard ({s}).", .{@errorName(err)});
-        errdefer content.deinit();
-        const info: SelectionInfo = switch (content) {
-            .empty => .{ .kind = "empty" },
-            .text => |t| .{ .kind = "text", .text = try arena.dupe(u8, t) },
-            .image => |png| blk: {
-                const size = image.pngSize(png) orelse image.Size{ .width = 0, .height = 0 };
-                const thumb = image.fitWithin(gpa, png, 512) catch |err| return imageFail(err);
-                defer gpa.free(thumb);
-                const uri = try image.dataUri(gpa, thumb);
-                defer gpa.free(uri);
-                break :blk .{ .kind = "image", .preview = try arena.dupe(u8, uri), .width = size.width, .height = size.height };
-            },
-        };
-        replace(&current_input, content);
-        return info;
-    }
-
-    /// OCR of the selected image through the vision model; the text becomes
-    /// the working selection.
-    pub fn extract_image_text(arena: std.mem.Allocator) ![]const u8 {
-        try acquireBusy();
-        defer busy.store(false, .release);
-        const s = try shared.get(io, arena);
-
-        state_mutex.lockUncancelable(io);
-        const png: ?[]u8 = switch (current_input) {
-            .image => |p| arena.dupe(u8, p) catch null,
-            else => null,
-        };
-        state_mutex.unlock(io);
-        const src = png orelse return oriel.ipc.fail("No image selected.", .{});
-
-        const scaled = image.fitWithin(gpa, src, s.ocr.maxDimension) catch |err| return imageFail(err);
-        defer gpa.free(scaled);
-        var profile = s.activeProfile();
-        if (s.ocr.modelOverride.len > 0) profile.model = s.ocr.modelOverride;
-        const system = if (std.mem.trim(u8, s.ocr.systemPrompt, " \t\r\n").len > 0) s.ocr.systemPrompt else ai.ocr_system_prompt;
-
-        // Report what's happening now: with no event the menu sits on
-        // "Starting…" for the whole (non-streamed) OCR request.
-        _ = emitFirstProgress(profile);
-
-        var diag: ai.Diag = .{};
-        const text = ai.complete(io, gpa, arena, .{
-            .profile = profile,
-            .system = system,
-            .user = .{ .image_with_text = .{ .text = ai.ocr_user_text, .png = scaled } },
-        }, &diag) catch |err| switch (err) {
-            error.AiFailed => return if (std.mem.startsWith(u8, diag.message, "API 4"))
-                oriel.ipc.fail("The active model may not support images (try a vision model like gemma4:e4b). {s}", .{diag.message})
-            else
-                oriel.ipc.fail("{s}", .{diag.message}),
-            else => return err,
-        };
-        replace(&current_input, .{ .text = try gpa.dupe(u8, text) });
-        return text;
-    }
-
-    pub fn copy_text(_: std.mem.Allocator, args: struct { text: []const u8 }) !void {
-        oriel.clipboard.writeText(args.text) catch |err| return oriel.ipc.fail("Could not write the clipboard ({s}).", .{@errorName(err)});
-    }
+    pub const get_selection = actions.get_selection;
+    pub const extract_image_text = actions.extract_image_text;
+    pub const copy_text = actions.copy_text;
 
     /// The built-in voice reads text (`lang`: an espeak language like "en-us"
     /// or a translate target like "French", "" to guess it; `voice`
@@ -986,236 +259,15 @@ pub const Commands = struct {
         };
     }
 
-    /// Paste a result the user read in the menu (after Shift+action): put it
-    /// on the clipboard and send Ctrl+V to the app underneath, like a normal
-    /// action would have done right away.
-    pub fn paste_result(arena: std.mem.Allocator, args: struct { text: []const u8 }) !ProcessResult {
-        try acquireBusy();
-        defer busy.store(false, .release);
-        const s = try shared.get(io, arena);
-        return deliver(args.text, s);
-    }
+    pub const paste_result = actions.paste_result;
+    pub const process_ai_action = actions.process_ai_action;
+    pub const process_ai_custom = actions.process_ai_custom;
+    pub const process_text = actions.process_text;
+    pub const process_text_stream = actions.process_text_stream;
 
-    /// `show`: keep the result in the menu (Shift+action) instead of pasting
-    /// it over the selection; also when Settings say "show".
-    pub fn process_ai_action(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, show: bool = false }) !ProcessResult {
-        try acquireBusy();
-        defer busy.store(false, .release);
-        const s = try shared.get(io, arena);
-        const text = try selectionText(arena);
-        log.info("action {s}{s}{s} ({s}) on {d} chars", .{ args.action, if (args.targetLang != null) " → " else "", args.targetLang orelse "", args.level orelse "balanced", text.len });
-        const r = try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
-        const output = try completeWithProgress(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = text } });
-        if (args.show or s.showResults()) return showResult(output);
-        return deliver(output, s);
-    }
-
-    pub fn process_ai_custom(arena: std.mem.Allocator, args: struct { instruction: []const u8, show: bool = false }) !ProcessResult {
-        try acquireBusy();
-        defer busy.store(false, .release);
-        const s = try shared.get(io, arena);
-        const text = try selectionText(arena);
-        const system = try ai.instructionPrompt(arena, args.instruction);
-        const output = try completeWithProgress(arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } });
-        if (args.show or s.showResults()) return showResult(output);
-        return deliver(output, s);
-    }
-
-    /// Playground: transform text directly, no clipboard.
-    pub fn process_text(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, text: []const u8 }) ![]const u8 {
-        const s = try shared.get(io, arena);
-        const r = try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
-        return complete(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = args.text } });
-    }
-
-    /// Streaming variant: `ghostpen://chunk` per delta, then `done` (the
-    /// final text, which replaces the chunks) or `error`, to the Playground.
-    /// `instruction` (the Playground's prompt bar) replaces the action with a
-    /// freeform one, like the menu's process_ai_custom.
-    pub fn process_text_stream(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, text: []const u8, instruction: ?[]const u8 = null }) !void {
-        const s = try shared.get(io, arena);
-        const r: Resolved = if (args.instruction) |ins|
-            .{ .profile = s.activeProfile(), .system = try ai.instructionPrompt(arena, ins) }
-        else
-            try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
-        const Emit = struct {
-            fn chunk(_: void, delta: []const u8) void {
-                events.emitTo(windowFor("playground"), .@"ghostpen://chunk", delta) catch {};
-            }
-        };
-        var diag: ai.Diag = .{};
-        const final = ai.completeStream(io, gpa, arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = args.text } }, {}, Emit.chunk, &diag) catch |err| {
-            const msg = if (err == error.AiFailed) diag.message else @errorName(err);
-            events.emitTo(windowFor("playground"), .@"ghostpen://error", msg) catch {};
-            return;
-        };
-        events.emitTo(windowFor("playground"), .@"ghostpen://done", final) catch {};
-    }
-
-    // ---- Summarize a link ----
-
-    /// The summary window's page asks for the flow's state when it loads:
-    /// its listeners attach after the first event was broadcast, so here is
-    /// what happened so far (the stage, the page title and the markdown).
-    pub fn summary_state(arena: std.mem.Allocator) !SummaryState {
-        summary_mutex.lockUncancelable(io);
-        defer summary_mutex.unlock(io);
-        // Copies: the globals change once the lock is released, before the
-        // reply is serialized.
-        var out = link_summary;
-        out.title = arena.dupe(u8, link_summary.title) catch "";
-        out.message = arena.dupe(u8, link_summary.message) catch "";
-        out.markdown = arena.dupe(u8, summary_markdown.items) catch "";
-        out.thinking = arena.dupe(u8, summary_thinking.items) catch "";
-        // The read-aloud's whole page (kept under the TTS request limit).
-        const limit = 200_000;
-        out.page_text = arena.dupe(u8, summary_page_text[0..@min(summary_page_text.len, limit)]) catch "";
-        return out;
-    }
-
-    /// Read a URL or a file on this machine (menu selection), summarize its
-    /// document with the active profile and stream the answer to the
-    /// summary window as Markdown.
-    /// Failures of the page or the model report to the window, not the menu
-    /// (the menu is already behind the window the user is looking at).
-    pub fn summarize_link(arena: std.mem.Allocator, args: struct { url: []const u8, level: ?[]const u8 = null, thinking: bool = false }) !void {
-        try acquireBusy();
-        defer busy.store(false, .release);
-        const url = std.mem.trim(u8, args.url, " \t\r\n");
-        if (url.len == 0) return oriel.ipc.fail("No link to summarize.", .{});
-
-        {
-            summary_mutex.lockUncancelable(io);
-            defer summary_mutex.unlock(io);
-            summary_markdown.clearRetainingCapacity();
-            summary_thinking.clearRetainingCapacity();
-            link_summary.thinking_requested = args.thinking;
-            if (summary_page_text.len > 0) gpa.free(summary_page_text);
-            summary_page_text = &.{};
-        }
-        summarySet("fetching", url, 0, "");
-        showWindow("summary", true);
-
-        var diag: web_page.Diag = .{};
-        // A web link fetches; anything else (file://, ~/x, /x, ./x, .md …)
-        // is a path on this machine. A bare "//host/x" was meant as a link.
-        const is_http = std.mem.startsWith(u8, url, "http://") or std.mem.startsWith(u8, url, "https://");
-        if (!is_http and std.mem.startsWith(u8, url, "//")) {
-            summarySet("error", url, 0, "Links need a scheme (https://…), or give a file path (~/docs/report.md).");
-            log.warn("summarize: {s}: needs a scheme", .{url});
-            return;
-        }
-        const page = (if (is_http)
-            web_page.read(io, gpa, arena, url, &diag)
-        else
-            web_page.readPath(io, arena, environ_map.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME"), url, &diag)) catch |err| blk: {
-            const msg: []const u8 = switch (err) {
-                error.AiFailed => diag.message,
-                error.OutOfMemory => "Out of memory reading the page.",
-            };
-            summarySet("error", url, 0, msg);
-            log.warn("summarize: {s}: {s}", .{ url, msg });
-            break :blk null;
-        };
-        const pd = page orelse return;
-        {
-            // Keep the readable text for the read-aloud (whole page).
-            summary_mutex.lockUncancelable(io);
-            defer summary_mutex.unlock(io);
-            summary_page_text = gpa.dupe(u8, pd.text) catch "";
-        }
-        summarySet("reading", pd.title, pd.text.len, "");
-        log.info("summarize: {s}: {s} ({d} chars)", .{ url, pd.title, pd.text.len });
-
-        const Emit = struct {
-            failed: bool = false,
-            fn chunk(self: *@This(), delta: ai.channels.Delta) void {
-                if (self.failed) return;
-                summary_mutex.lockUncancelable(io);
-                defer summary_mutex.unlock(io);
-                const target = if (delta.channel == .answer) &summary_markdown else &summary_thinking;
-                target.appendSlice(gpa, delta.text) catch {
-                    self.failed = true;
-                    return;
-                };
-                link_summary.markdown = summary_markdown.items;
-                link_summary.thinking = summary_thinking.items;
-                link_summary.revision += 1;
-                events.emitTo(windowFor("summary"), .@"ghostpen://summary-chunk", .{
-                    .channel = delta.channel,
-                    .text = delta.text,
-                    .revision = link_summary.revision,
-                }) catch {};
-            }
-        };
-        var emit: Emit = .{};
-        summarySet("writing", pd.title, pd.text.len, "");
-        var ai_diag: ai.Diag = .{};
-        _ = ai.completeStreamChannels(io, gpa, arena, .{
-            .profile = (try shared.get(io, arena)).activeProfile(),
-            .system = try web_page.summaryPrompt(arena, web_page.parseLevel(args.level)),
-            .user = .{ .text = try pd.prompt(arena) },
-        }, args.thinking, &emit, Emit.chunk, &ai_diag) catch |err| {
-            const msg: []const u8 = if (err == error.AiFailed) ai_diag.message else @errorName(err);
-            summarySet("error", pd.title, pd.text.len, msg);
-            log.warn("summarize: the AI request failed: {s}", .{msg});
-            return;
-        };
-        if (emit.failed) {
-            summarySet("error", pd.title, pd.text.len, "Out of memory keeping the summary.");
-            return;
-        }
-        summarySet("ready", pd.title, pd.text.len, "");
-    }
-
-    /// Export the summary through a save dialog: as Markdown, or as PDF
-    /// typeset from the Markdown (`src/pdf.zig`) with `images` carrying the
-    /// rendered Mermaid diagrams (the fence's source is its key). `""`
-    /// means the user backed out; the return is what the window flashes.
-    pub fn export_summary(arena: std.mem.Allocator, args: struct {
-        title: []const u8,
-        markdown: []const u8,
-        images: []const pdf.Image = &.{},
-        format: []const u8 = "markdown",
-    }) ![]const u8 {
-        const is_pdf = std.mem.eql(u8, args.format, "pdf");
-        if (std.mem.trim(u8, args.markdown, " \n\t").len == 0)
-            return oriel.ipc.fail("Nothing to export yet: the summary isn't there.", .{});
-        var data: []const u8 = args.markdown;
-        if (is_pdf) {
-            const day = @import("meeting_store.zig").localNow();
-            data = pdf.render(arena, .{
-                .title = args.title,
-                .subtitle = try std.fmt.allocPrint(arena, "GhostPen summary · {d:0>4}-{d:0>2}-{d:0>2}", .{ day.year, day.month, day.day }),
-                .markdown = args.markdown,
-                .images = args.images,
-            }) catch |err| return oriel.ipc.fail("Could not typeset the summary ({s}).", .{@errorName(err)});
-            for (args.images, 0..) |img, i| {
-                const decoded = pdf.decode64(arena, img.jpeg) catch &.{};
-                log.info("export image {d}: {d}x{d}, {d} b64 chars, {d} bytes", .{ i, img.width, img.height, img.jpeg.len, decoded.len });
-                if (environ_map.get("GHOSTPEN_EXPORT_PATH") != null and decoded.len > 0) {
-                    const dumps = std.fmt.allocPrint(arena, "/tmp/ghostpen-export-{d}.jpg", .{i}) catch "";
-                    if (dumps.len > 0) {
-                        const df = std.Io.Dir.cwd().createFile(io, dumps, .{}) catch null;
-                        if (df) |f| {
-                            defer f.close(io);
-                            f.writeStreamingAll(io, decoded) catch {};
-                        }
-                    }
-                }
-            }
-        }
-        const title = if (is_pdf) "Export the summary as PDF" else "Export the summary as Markdown";
-        // Tests (GHOSTPEN_EXPORT_PATH) skip the dialog.
-        const path = if (environ_map.get("GHOSTPEN_EXPORT_PATH")) |forced| (gpa.dupe(u8, forced) catch return error.OutOfMemory) else ((oriel.dialog.saveFile(gpa, .{ .title = title }) catch |err|
-            return oriel.ipc.fail("Could not open the save dialog ({s}).", .{@errorName(err)})) orelse return "");
-        errdefer gpa.free(path);
-        oriel.dialog.writeFile(io, path, data) catch |err|
-            return oriel.ipc.fail("Could not write the file ({s}).", .{@errorName(err)});
-        gpa.free(path);
-        log.info("summary exported as {s} ({d} bytes)", .{ args.format, data.len });
-        return if (is_pdf) "Exported as PDF" else "Exported as Markdown";
-    }
+    pub const summary_state = summaries.summary_state;
+    pub const summarize_link = summaries.summarize_link;
+    pub const export_summary = summaries.export_summary;
 
     // ---- built-in models (Settings → Built-in models) ----
 
@@ -1246,21 +298,11 @@ pub const Commands = struct {
     /// Progress goes to the Settings window as `ghostpen://llm-download`.
     pub fn llm_download_model(arena: std.mem.Allocator, args: struct { id: []const u8 }) !void {
         const d = try llmDirs(arena);
-        const Emit = struct {
-            fn progress(_: void, p: llm_models.Progress) void {
-                events.emitTo(windowFor("settings"), .@"ghostpen://llm-download", p) catch {};
-            }
-        };
+        const downloads = @import("app_downloads.zig");
+        const emit = downloads.Emitter(.llm).progress;
         var status: std.http.Status = .ok;
-        _ = llm_models.download(io, gpa, arena, d, args.id, {}, Emit.progress, &status) catch |err| {
-            // Another download is running: its progress bar stays as it is.
-            if (err == error.Busy) return oriel.ipc.fail("Another model is downloading.", .{});
-            const message: []const u8 = try llm_models.downloadErrorMessage(arena, err, status);
-            Emit.progress({}, .{ .id = args.id, .state = if (err == error.Cancelled) "cancelled" else "error", .message = message });
-            if (err == error.Cancelled) return;
-            return oriel.ipc.fail("{s}", .{message});
-        };
-        Emit.progress({}, .{ .id = args.id, .state = "done" });
+        const result = llm_models.download(io, gpa, arena, .{ .d = d, .id = args.id, .status_out = &status }, {}, emit);
+        return downloads.finish(arena, args.id, status, result, emit);
     }
 
     pub fn llm_cancel_download(_: std.mem.Allocator) void {
@@ -1276,38 +318,8 @@ pub const Commands = struct {
             oriel.ipc.fail("Could not delete the model ({s}).", .{@errorName(err)});
     }
 
-    /// The menu closed without pasting (Escape, Close, a cancelled or failed
-    /// action): put back what the clipboard held before the trigger's copy,
-    /// unless the clipboard changed since (the user copied something else).
-    pub fn menu_dismissed(_: std.mem.Allocator) void {
-        state_mutex.lockUncancelable(io);
-        const snap = snapshot;
-        snapshot = .empty;
-        const copied: ?[]u8 = switch (current_input) {
-            .text => |t| gpa.dupe(u8, t) catch null,
-            else => null,
-        };
-        state_mutex.unlock(io);
-        defer if (copied) |c| gpa.free(c);
-        if (snap == .empty) return;
-        const still_selection = blk: {
-            const now = oriel.clipboard.readText(gpa) catch break :blk false;
-            defer gpa.free(now);
-            // An image selection has no text to compare: the clipboard then holds no text.
-            break :blk if (copied) |c| std.mem.eql(u8, now, c) else std.mem.trim(u8, now, " \t\r\n").len == 0;
-        };
-        if (!still_selection) {
-            snap.deinit();
-            return;
-        }
-        restoreSnapshot(snap, 0);
-    }
-
-    /// Stop the running AI request, when it runs on the built-in model (it
-    /// returns what it has; an endpoint request runs to its timeout).
-    pub fn cancel_ai(_: std.mem.Allocator) void {
-        local_llm.cancel(io);
-    }
+    pub const menu_dismissed = actions.menu_dismissed;
+    pub const cancel_ai = actions.cancel_ai;
 
     /// Free the built-in model's memory now.
     pub fn llm_unload(_: std.mem.Allocator) void {
@@ -1338,67 +350,11 @@ pub const Commands = struct {
     /// What's running, for Settings → About (and bug reports): versions,
     /// system, CPU, memory, the GPU backend, the window layout and the
     /// on-device engines this build has.
-    pub fn system_info(arena: std.mem.Allocator) !SystemInfo {
-        const build_opts = @import("ghostpen_build");
-        var info: SystemInfo = .{
-            .version = build_opts.version,
-            .oriel = build_opts.oriel_version,
-            .os = if (builtin.abi.isAndroid()) "Android" else switch (builtin.os.tag) {
-                .linux => "Linux",
-                .windows => "Windows",
-                .macos => "macOS",
-                else => @tagName(builtin.os.tag),
-            },
-            .arch = @tagName(builtin.cpu.arch),
-            .abi = @tagName(builtin.abi),
-            .build = @tagName(builtin.mode),
-            .cpus = @intCast(std.Thread.getCpuCount() catch 0),
-            .layout = if (single_window) "single" else "windows",
-            .session = if (builtin.abi.isAndroid()) "android" else sessionName(),
-            .system_ai = oriel.system_ai.available,
-            .system_voice = oriel.tts.systemAvailable(),
-            .speech_recognition = builtin.abi.isAndroid() and oriel.dictation.available,
-        };
-        if (builtin.os.tag == .linux) {
-            info.memory_mb = memTotalMb(arena);
-            if (builtin.abi.isAndroid()) {
-                info.os_version = try std.fmt.allocPrint(arena, "{s} (API {s})", .{ systemProperty(arena, "ro.build.version.release"), systemProperty(arena, "ro.build.version.sdk") });
-                info.device = try std.fmt.allocPrint(arena, "{s} {s}", .{ systemProperty(arena, "ro.product.manufacturer"), systemProperty(arena, "ro.product.model") });
-            } else {
-                const u = std.posix.uname();
-                info.os_version = try arena.dupe(u8, std.mem.sliceTo(&u.release, 0));
-            }
-        }
-        const st = oriel.tts.status();
-        info.gpu = try arena.dupe(u8, st.backend);
-        return info;
-    }
+    pub const system_info = system.system_info;
+    pub const system_ai_status = system.system_ai_status;
+    pub const system_ai_download = system.system_ai_download;
 
-    /// The device's own model: whether this build has it, and its state
-    /// ("available", "downloadable", "downloading", "unavailable") with why.
-    pub fn system_ai_status(arena: std.mem.Allocator) !struct { built: bool, state: []const u8, reason: []const u8 } {
-        if (comptime !oriel.system_ai.available) return .{ .built = false, .state = "unavailable", .reason = "Not in this build." };
-        const st = oriel.system_ai.status();
-        return .{ .built = true, .state = @tagName(st.state), .reason = try arena.dupe(u8, st.reason()) };
-    }
-
-    /// Download the device's model (progress: the page's "system_ai:download").
-    pub fn system_ai_download(_: std.mem.Allocator) !void {
-        if (comptime !oriel.system_ai.available) return oriel.ipc.fail("Not in this build.", .{});
-        oriel.system_ai.download(null) catch |err| return oriel.ipc.fail("Couldn't download the on-device model ({s}).", .{@errorName(err)});
-    }
-
-    /// The window the page runs in: single-window mode, the page to show,
-    /// and which overlays float (the sidebar opens those instead).
-    pub fn ui_state(_: std.mem.Allocator) struct { single: bool, android: bool, route: []const u8, float_captions: bool, float_dictation: bool } {
-        return .{
-            .single = single_window,
-            .android = builtin.abi.isAndroid(),
-            .route = current_route,
-            .float_captions = float_captions,
-            .float_dictation = float_dictation,
-        };
-    }
+    pub const ui_state = app_windows.ui_state;
 
     // Captions and dictation live in their own modules.
     pub const open_captions = captions.Commands.open_captions;
@@ -1421,10 +377,11 @@ pub const Commands = struct {
     pub const dictation_set_language = dictation.Commands.dictation_set_language;
     pub const dictation_set_proofread = dictation.Commands.dictation_set_proofread;
     pub const captions_set_meeting = captions.Commands.captions_set_meeting;
+
     pub const open_meetings = meetings.Commands.open_meetings;
-    pub const meetings_recording_status = meetings.Commands.meetings_recording_status;
-    pub const meetings_start_recording = meetings.Commands.meetings_start_recording;
-    pub const meetings_stop_recording = meetings.Commands.meetings_stop_recording;
+    pub const meetings_recording_status = captions.Commands.meetings_recording_status;
+    pub const meetings_start_recording = captions.Commands.meetings_start_recording;
+    pub const meetings_stop_recording = captions.Commands.meetings_stop_recording;
     pub const meetings_list = meetings.Commands.meetings_list;
     pub const meetings_get = meetings.Commands.meetings_get;
     pub const meetings_update = meetings.Commands.meetings_update;
@@ -1432,6 +389,7 @@ pub const Commands = struct {
     pub const meetings_chat_status = meetings.Commands.meetings_chat_status;
     pub const meetings_delete = meetings.Commands.meetings_delete;
     pub const meetings_reprocess = meetings.Commands.meetings_reprocess;
+    pub const meetings_stop_transcription = meetings.Commands.meetings_stop_transcription;
     pub const meetings_export = meetings.Commands.meetings_export;
     pub const meetings_open_folder = meetings.Commands.meetings_open_folder;
     pub const meetings_release_audio = meetings.Commands.meetings_release_audio;
@@ -1444,22 +402,6 @@ pub const Commands = struct {
 
 /// The working selection; when the menu hasn't read one, the clipboard
 /// (as the Tauri app does). Runs on a worker thread (clipboard reads block).
-fn selectionText(arena: std.mem.Allocator) ![]const u8 {
-    {
-        state_mutex.lockUncancelable(io);
-        defer state_mutex.unlock(io);
-        switch (current_input) {
-            .text => |t| return arena.dupe(u8, t),
-            .image => return oriel.ipc.fail("An image is selected: extract its text first.", .{}),
-            .empty => {},
-        }
-    }
-    const text = oriel.clipboard.readText(gpa) catch |err| return oriel.ipc.fail("Could not read the clipboard ({s}).", .{@errorName(err)});
-    defer gpa.free(text);
-    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return oriel.ipc.fail("Nothing selected: highlight some text, then trigger GhostPen.", .{});
-    return arena.dupe(u8, text);
-}
-
 // ---- hotkeys, tray, launch flags -------------------------------------------------------
 
 /// Triggers of the registered hotkeys (the registration keeps pointers to them).
@@ -1563,47 +505,38 @@ pub fn refreshTrayIcon() void {
     }.run);
 }
 
-fn onTrayMenu(id: []const u8, _: ?bool) void {
-    const eql = std.mem.eql;
-    if (eql(u8, id, "show")) {
-        triggerMenuFlow();
-    } else if (eql(u8, id, "dictate")) {
-        dictation.toggle();
-    } else if (eql(u8, id, "captions")) {
-        captions.open();
-    } else if (eql(u8, id, "playground")) {
-        showWindow("playground", false);
-    } else if (eql(u8, id, "summary")) {
-        showWindow("summary", false);
-    } else if (eql(u8, id, "meetings")) {
-        showWindow("meetings", false);
-    } else if (eql(u8, id, "settings")) {
-        showWindow("settings", false);
-    } else if (eql(u8, id, "quit")) {
-        App.quit(0);
+const Shortcut = enum { trigger, dictate, captions, settings, playground, summary, meetings, quit };
+
+const tray_shortcuts = std.StaticStringMap(Shortcut).initComptime(.{
+    .{ "show", .trigger },      .{ "dictate", .dictate },       .{ "captions", .captions },
+    .{ "settings", .settings }, .{ "playground", .playground }, .{ "summary", .summary },
+    .{ "meetings", .meetings }, .{ "quit", .quit },
+});
+
+const launch_shortcuts = std.StaticStringMap(Shortcut).initComptime(.{
+    .{ "--trigger", .trigger },   .{ "--voice-input", .dictate },   .{ "--captions", .captions },
+    .{ "--settings", .settings }, .{ "--playground", .playground }, .{ "--summary", .summary },
+    .{ "--meetings", .meetings },
+});
+
+fn runShortcut(shortcut: Shortcut, from_tray: bool) void {
+    switch (shortcut) {
+        .trigger => triggerMenuFlow(),
+        .dictate => dictation.toggle(),
+        .captions => if (from_tray) captions.open() else captions.toggle(),
+        .quit => App.quit(0),
+        .settings, .playground, .summary, .meetings => showWindow(@tagName(shortcut), false),
     }
 }
 
-/// `--trigger`, `--voice-input`, `--captions`, `--settings`, `--playground`
-/// (from the first launch or a later one: e.g. a compositor keybinding).
+fn onTrayMenu(id: []const u8, _: ?bool) void {
+    if (tray_shortcuts.get(id)) |shortcut| runShortcut(shortcut, true);
+}
+
+/// Apply the flags from the first launch or a later instance.
 fn handleArgs(args: []const []const u8) void {
-    const eql = std.mem.eql;
-    for (args) |a| {
-        if (eql(u8, a, "--trigger")) {
-            triggerMenuFlow();
-        } else if (eql(u8, a, "--voice-input")) {
-            dictation.toggle();
-        } else if (eql(u8, a, "--captions")) {
-            captions.toggle();
-        } else if (eql(u8, a, "--settings")) {
-            showWindow("settings", false);
-        } else if (eql(u8, a, "--playground")) {
-            showWindow("playground", false);
-        } else if (eql(u8, a, "--summary")) {
-            showWindow("summary", false);
-        } else if (eql(u8, a, "--meetings")) {
-            showWindow("meetings", false);
-        }
+    for (args) |arg| {
+        if (launch_shortcuts.get(arg)) |shortcut| runShortcut(shortcut, false);
     }
 }
 
@@ -1660,7 +593,7 @@ fn setup() !void {
     updates.init(environ_map);
     // Single-window mode is an app: its window opens at start (`--tray`, the
     // autostart, keeps it in the tray), unless a flag picks the page.
-    if (single_window and !hasArg(launch_args, "--tray") and !hasPageArg(launch_args)) showWindow("main", false);
+    if (app_windows.isSingle() and !hasArg(launch_args, "--tray") and !hasPageArg(launch_args)) showWindow("main", false);
     handleArgs(launch_args);
 }
 
@@ -1716,28 +649,29 @@ fn setUpTray() void {
     };
 }
 
-fn probeInput() void {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    defer input_probed.store(true, .release);
-    if (!oriel.input.available) return;
-    const check = oriel.input.check(arena.allocator(), .{ .io = io, .icon_png = app.build.icon.? }) catch return;
-    input_available.store(check.ok, .release);
-    if (!check.ok) log.info("synthetic input unavailable ({s}): manual-copy mode", .{check.detail});
-}
+const desktop_services: services.Context = .{
+    .io = &io,
+    .shared = &shared,
+    .environ_map = &environ_map,
+    .busy = &busy,
+    .ensureMicrophone = &system.ensureMicrophone,
+    .windowFor = &windowFor,
+    .showWindow = &showWindow,
+    .translateText = &actions.translateText,
+    .proofread = &actions.proofread,
+    .pasteFromWindow = &actions.pasteFromWindow,
+    .refreshTrayIcon = &refreshTrayIcon,
+    .builtinConfig = &builtinConfig,
+    .builtinConfigForModel = &builtinConfigForModel,
+    .llmDirs = &llmDirs,
+};
 
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1 and std.mem.eql(u8, args[1], "logs"))
-        return @import("logs.zig").run(init, args[2..], app.build.id);
-    // The built-in model runner (started by local_llm.zig): no GUI.
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--llm-helper"))
-        return @import("llm_helper.zig").main(io, gpa, args[2..]);
-    // The whisper runner (started by models.zig): no GUI.
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--whisper-helper"))
-        return @import("whisper_helper.zig").main(io, gpa, args[2..]);
     environ_map = init.environ_map;
+    services.context = &desktop_services;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (try runHelper(init, args)) |code| return code;
     // Android: models and voices in the app's storage for large files.
     if (builtin.abi.isAndroid()) {
         if (oriel.paths.appExternal(init.arena.allocator(), .{ .name = "GhostPen" })) |dir| {
@@ -1748,9 +682,10 @@ pub fn main(init: std.process.Init) !u8 {
     const tts_ready = tts.setUp(io, gpa, init.arena.allocator(), init.environ_map);
     self_exe = std.process.executablePathAlloc(io, init.arena.allocator()) catch null;
     @import("models.zig").helper_exe = self_exe;
+    child_guard.configure(io, init.arena.allocator(), self_exe);
     @import("models.zig").free_gpu = &freeGpuForSpeech;
     ai.local_resolver = &resolveLocal;
-    if (oriel.system_ai.available) ai.system_generate = &systemGenerate;
+    if (oriel.system_ai.available) ai.system_generate = &system.systemGenerate;
     // Whisper models other apps (GhostReel) downloaded are reused.
     if (llmDirs(init.arena.allocator())) |d| {
         @import("models.zig").search_dirs = d.others;
@@ -1762,62 +697,35 @@ pub fn main(init: std.process.Init) !u8 {
         if (shared.get(io, init.arena.allocator())) |s| tts.setDefaultVoice(s.voice) else |_| {}
         return @import("say.zig").run(io, gpa, init.arena.allocator(), init.environ_map, args[2..], tts_ready);
     }
-    for (args[1..]) |a| {
-        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            std.debug.print(
-                \\Usage: ghostpen [--trigger | --voice-input | --captions | --settings | --playground | --summary | --meetings | --tray]
-                \\       ghostpen say [OPTIONS] [TEXT...]   (speak aloud; `ghostpen say --help`)
-                \\       ghostpen logs [-f | --follow]
-                \\
-                \\A running GhostPen receives these flags from later launches, so a
-                \\desktop keybinding can run e.g. `ghostpen --trigger`.
-                \\
-            , .{});
-            return 0;
-        }
-        if (std.mem.eql(u8, a, "-V") or std.mem.eql(u8, a, "--version")) {
-            std.debug.print("ghostpen {s}\n", .{@import("ghostpen_build").version});
-            return 0;
-        }
-        // `ghostpen --say "text" [--lang en-us] [--voice af_heart] [--model id]`:
-        // read it through the built-in voice, then exit. The first run
-        // downloads the model and the voice (see src/tts.zig).
-        if (std.mem.eql(u8, a, "--say")) {
-            var req: tts.Request = .{ .text = "Hello" };
-            var i: usize = 0;
-            const rest = args[2..];
-            while (i < rest.len) : (i += 1) {
-                const arg = rest[i];
-                const value = if (i + 1 < rest.len) rest[i + 1] else null;
-                if (value) |v| {
-                    if (std.mem.eql(u8, arg, "--lang")) req.lang = v;
-                    if (std.mem.eql(u8, arg, "--voice")) req.voice = v;
-                    if (std.mem.eql(u8, arg, "--model")) req.model = v;
-                    if (std.mem.eql(u8, arg, "--lang") or std.mem.eql(u8, arg, "--voice") or std.mem.eql(u8, arg, "--model")) {
-                        i += 1;
-                        continue;
-                    }
-                }
-                req.text = arg;
-            }
-            if (!tts_ready) {
-                std.debug.print("No data directory for the voice.\n", .{});
-                return 1;
-            }
-            defer oriel.tts.deinit();
-            const r = tts.say(gpa, req) catch return 1;
-            defer {
-                gpa.free(r.voice);
-                gpa.free(r.lang);
-                gpa.free(r.backend);
-            }
-            std.debug.print("Said it ({s}, {s}, on {s}): first audio in {d} ms (model load {d} ms), {d:.1} s of audio synthesized in {d} ms.\n", .{
-                r.voice, r.lang, r.backend, r.first_audio_ms, r.load_ms, r.audio_s, r.synth_ms,
-            });
-            return 0;
-        }
+    if (@import("app_launch.zig").earlyExit(gpa, args, tts_ready)) |code| return code;
+    return runDesktop(init, args[1..]);
+}
+
+/// The commands that run before any of the app is set up: the helper
+/// programs GhostPen starts itself, and `logs`. Null when
+/// `args` is none of them.
+fn runHelper(init: std.process.Init, args: []const [:0]const u8) !?u8 {
+    if (args.len < 2) return null;
+    const command = args[1];
+    // Supervise a helper tree before initializing the desktop app.
+    if (std.mem.eql(u8, command, child_guard.flag)) {
+        const words = try init.arena.allocator().alloc([]const u8, args.len - 2);
+        for (words, args[2..]) |*word, arg| word.* = arg;
+        return child_guard.main(io, words);
     }
-    launch_args = args[1..];
+    if (std.mem.eql(u8, command, "logs"))
+        return try @import("logs.zig").run(init, args[2..], app.build.id);
+    // The built-in model runner (started by local_llm.zig): no GUI.
+    if (std.mem.eql(u8, command, "--llm-helper"))
+        return @import("llm_helper.zig").main(io, gpa, args[2..]);
+    // The whisper runner (started by models.zig): no GUI.
+    if (std.mem.eql(u8, command, "--whisper-helper"))
+        return @import("whisper_helper.zig").main(io, gpa, args[2..]);
+    return null;
+}
+
+fn runDesktop(init: std.process.Init, args: []const []const u8) !u8 {
+    launch_args = args;
     // The reading's own states (downloading, errors in words) go to every window.
     tts.emit = &ttsStateChanged;
 
@@ -1840,55 +748,17 @@ pub fn main(init: std.process.Init) !u8 {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         if (shared.get(io, arena.allocator())) |s| {
-            if (s.singleWindow()) single_window = true;
-            float_captions = s.captions.float;
-            float_dictation = s.dictation.float;
+            app_windows.configure(s);
             tts.setEngine(s.voiceEngine);
             tts.setDefaultVoice(s.voice);
         } else |_| {}
     }
-    // Android has no floating windows (yet): captions and dictation are pages.
-    if (builtin.abi.isAndroid()) {
-        float_captions = false;
-        float_dictation = false;
-    }
+    app_windows.applyPlatformPolicy();
     // Android has one window and no overlays: always single.
-    if (builtin.abi.isAndroid()) return runApp(init, single_config);
-    if (single_window) return runApp(init, single_config);
-    return runApp(init, windows_config);
+    if (builtin.abi.isAndroid()) return runApp(init, app_windows.single_config);
+    if (app_windows.isSingle()) return runApp(init, app_windows.single_config);
+    return runApp(init, app_windows.windows_config);
 }
-
-/// The menu: a frameless floating panel, shown by the trigger.
-const windows_config: App.WindowOptions = .{
-    .title = "GhostPen",
-    .width = 460,
-    .height = 720,
-    .resizable = false,
-    .decorations = false,
-    // Linux: a normal window (fixed size, so tiling compositors float it),
-    // not a layer surface: those three options make it one on Wayland, and
-    // the compositor's close (Hyprland's Super+Q) then skipped the menu and
-    // closed the window behind it. It takes the focus when shown either way.
-    .always_on_top = builtin.os.tag != .linux,
-    .skip_taskbar = builtin.os.tag != .linux,
-    .placement = if (builtin.os.tag == .linux) null else .{},
-    // The page paints only its rounded panel (.menu): the corners show
-    // what's behind the window.
-    .transparent = true,
-    .visible = false,
-    .hide_on_close = true,
-};
-
-/// Single-window mode: the app window, every page in its sidebar.
-const single_config: App.WindowOptions = .{
-    .title = "GhostPen",
-    .url = "index.html?mode=single#/actions",
-    .width = 1100,
-    .height = 760,
-    .visible = false,
-    // Closing it leaves GhostPen in the tray (Quit is there).
-    .hide_on_close = !builtin.abi.isAndroid(),
-};
 
 fn runApp(init: std.process.Init, comptime window: App.WindowOptions) !u8 {
     return oriel.main(init, .{ .commands = Commands, .events = Events }, .{
@@ -1900,5 +770,6 @@ fn runApp(init: std.process.Init, comptime window: App.WindowOptions) !u8 {
 }
 
 fn onLifecycle(event: oriel.lifecycle.Event) void {
-    if (event == .terminating) @import("model_server.zig").removeDiscovery(io, environ_map);
+    if (event != .terminating) return;
+    @import("model_server.zig").removeDiscovery(io, environ_map);
 }

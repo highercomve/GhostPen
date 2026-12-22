@@ -1,0 +1,603 @@
+//! Clipboard selection, synthetic input, and AI editing commands.
+const std = @import("std");
+const oriel = @import("oriel");
+const app = @import("oriel_app");
+const ai = @import("ai.zig");
+const settings_mod = @import("settings.zig");
+const image = @import("image.zig");
+const local_llm = @import("local_llm.zig");
+const llm_models = @import("llm_models.zig");
+const services = @import("app_services.zig");
+const windows = @import("app_windows.zig");
+const event_api = @import("app_events.zig");
+const AiProgress = event_api.AiProgress;
+const events = event_api.events;
+const Settings = settings_mod.Settings;
+const App = oriel.App;
+const gpa = std.heap.smp_allocator;
+const log = std.log.scoped(.ghostpen);
+
+/// What the menu works on (the clipboard after the trigger's copy), and what
+/// the clipboard held before (restored after pasting). Owned by `gpa`.
+const Content = union(enum) {
+    empty,
+    text: []u8,
+    image: []u8, // PNG
+
+    fn deinit(self: Content) void {
+        switch (self) {
+            .empty => {},
+            .text, .image => |b| gpa.free(b),
+        }
+    }
+};
+
+var state_mutex: std.Io.Mutex = .init;
+var current_input: Content = .empty;
+var snapshot: Content = .empty;
+
+fn replace(slot: *Content, new: Content) void {
+    state_mutex.lockUncancelable(services.io());
+    defer state_mutex.unlock(services.io());
+    slot.deinit();
+    slot.* = new;
+}
+
+pub fn acquireBusy() !void {
+    if (services.context.?.busy.swap(true, .acq_rel)) return oriel.ipc.fail("Another action is still running.", .{});
+}
+
+/// Synthetic copy/paste works here (probed once at startup, off the UI
+/// thread); without it GhostPen runs in manual-copy mode.
+var input_available: std.atomic.Value(bool) = .init(false);
+var input_probed: std.atomic.Value(bool) = .init(false);
+
+pub fn useSynthetic(s: Settings) bool {
+    return input_available.load(.acquire) or s.forceSynthetic;
+}
+
+/// Wait (briefly) for the startup probe: a `--trigger` at launch must not
+/// fall into manual mode just because the probe hasn't finished.
+fn waitForInputProbe() void {
+    var waited: u32 = 0;
+    while (!input_probed.load(.acquire) and waited < 2000) : (waited += 20) {
+        services.io().sleep(.fromMilliseconds(20), .awake) catch return;
+    }
+}
+
+/// `{kind: "empty"} | {kind: "text", text} | {kind: "image", preview, width, height}`.
+const SelectionInfo = struct {
+    kind: []const u8,
+    text: ?[]const u8 = null,
+    preview: ?[]const u8 = null,
+    width: ?u32 = null,
+    height: ?u32 = null,
+
+    pub fn jsonStringify(self: SelectionInfo, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        if (self.text) |t| {
+            try jw.objectField("text");
+            try jw.write(t);
+        }
+        if (self.preview) |p| {
+            try jw.objectField("preview");
+            try jw.write(p);
+            try jw.objectField("width");
+            try jw.write(self.width orelse 0);
+            try jw.objectField("height");
+            try jw.write(self.height orelse 0);
+        }
+        try jw.endObject();
+    }
+};
+
+const ProcessResult = struct {
+    output: []const u8,
+    pasted: bool,
+    manual: bool,
+    /// Shown in the menu instead of pasted (Shift+action, or Settings).
+    shown: bool = false,
+};
+
+/// A local model setting for display: the catalog name, or the file's name.
+pub fn localModelName(model: []const u8) []const u8 {
+    if (llm_models.find(model)) |e| return e.name;
+    const base = std.fs.path.basename(if (std.mem.startsWith(u8, model, "file:")) model["file:".len..] else model);
+    return if (std.ascii.endsWithIgnoreCase(base, ".gguf")) base[0 .. base.len - ".gguf".len] else base;
+}
+
+// ---- AI helpers ------------------------------------------------------------------------
+
+fn parseLevel(level: ?[]const u8) ai.Level {
+    return std.meta.stringToEnum(ai.Level, level orelse "balanced") orelse .balanced;
+}
+
+const Resolved = struct { system: []const u8, profile: settings_mod.Profile };
+
+/// System prompt and profile for an action id (built-in or custom).
+fn resolveAction(arena: std.mem.Allocator, s: Settings, action: []const u8, lang: ?[]const u8, level: ai.Level) !Resolved {
+    var profile = s.activeProfile();
+    if (try ai.builtinPrompt(arena, action, lang, level)) |p| return .{ .system = p, .profile = profile };
+    for (s.customActions) |c| if (std.mem.eql(u8, c.id, action)) {
+        if (c.model.len > 0) profile.model = c.model;
+        return .{ .system = c.prompt, .profile = profile };
+    };
+    return oriel.ipc.fail("Unknown action: {s}", .{action});
+}
+
+/// Emit the first ai-progress event for a request about to run, so the menu
+/// leaves "Starting…" at once, and return the model name to report. A
+/// connected service is one request ("waiting"); the built-in model streams,
+/// so it reads "loading" until it's in memory, then "reading".
+fn emitFirstProgress(profile: settings_mod.Profile) []const u8 {
+    const local = profile.isLocal();
+    const model = if (local) localModelName(profile.model) else profile.name;
+    const first: []const u8 = if (!local) "waiting" else if (local_llm.loaded()) "reading" else "loading";
+    events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = first, .model = model }) catch {};
+    return model;
+}
+
+/// A menu action's completion, telling the menu how it goes
+/// (ghostpen://ai-progress). The built-in model streams, so the tokens are
+/// counted as they come; a connected service is one request.
+fn completeWithProgress(arena: std.mem.Allocator, input: ai.Request) ![]const u8 {
+    var req = input;
+    req.cancellation = local_llm.Cancellation.snapshot(&menu_cancel);
+    const local = req.profile.isLocal();
+    const model = emitFirstProgress(req.profile);
+    if (!local) return complete(arena, req);
+
+    const Counter = struct {
+        model: []const u8,
+        start: std.Io.Timestamp,
+        first_token: ?std.Io.Timestamp = null,
+        tokens: u32 = 0,
+        last_ms: i64 = -1000,
+
+        fn chunk(c: *@This(), _: []const u8) void {
+            const now = std.Io.Clock.awake.now(services.io());
+            if (c.first_token == null) c.first_token = now;
+            c.tokens += 1;
+            const ms = c.start.durationTo(now).toMilliseconds();
+            if (ms - c.last_ms < 120) return; // a few updates a second
+            c.last_ms = ms;
+            const writing_ms = c.first_token.?.durationTo(now).toMilliseconds();
+            const tok_s: f32 = if (writing_ms > 0) @as(f32, @floatFromInt(c.tokens)) * 1000 / @as(f32, @floatFromInt(writing_ms)) else 0;
+            events.emitTo("main", .@"ghostpen://ai-progress", AiProgress{ .stage = "writing", .model = c.model, .tokens = c.tokens, .tok_s = tok_s }) catch {};
+        }
+    };
+    var counter: Counter = .{ .model = model, .start = std.Io.Clock.awake.now(services.io()) };
+    var diag: ai.Diag = .{};
+    const result = ai.completeStream(services.io(), gpa, arena, .{ .req = req, .diag = &diag }, &counter, Counter.chunk);
+    return finishRequest(result, req.profile, diag.message, counter.start);
+}
+
+fn complete(arena: std.mem.Allocator, req: ai.Request) ![]const u8 {
+    var diag: ai.Diag = .{};
+    const start = std.Io.Clock.awake.now(services.io());
+    const result = ai.complete(services.io(), gpa, arena, req, &diag);
+    return finishRequest(result, req.profile, diag.message, start);
+}
+
+fn finishRequest(result: ai.Error![]const u8, profile: settings_mod.Profile, message: []const u8, start: std.Io.Timestamp) ![]const u8 {
+    const out = result catch |err| {
+        log.warn("AI request ({s} {s}) failed: {s}", .{ profile.name, profile.model, if (err == error.AiFailed) message else @errorName(err) });
+        return switch (err) {
+            error.AiFailed => oriel.ipc.fail("{s}", .{message}),
+            else => err,
+        };
+    };
+    const ms = start.durationTo(std.Io.Clock.awake.now(services.io())).toMilliseconds();
+    log.info("AI request ({s} {s}): {d} chars in {d} ms", .{ profile.name, profile.model, out.len, ms });
+    if (std.mem.trim(u8, out, " \t\r\n").len == 0) log.warn("AI request returned only whitespace", .{});
+    return out;
+}
+
+/// AI translation for captions (runs on the captions worker).
+pub fn translateText(arena: std.mem.Allocator, text: []const u8, target: []const u8) ![]const u8 {
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const system = (try ai.builtinPrompt(arena, "translate", target, .balanced)).?;
+    var diag: ai.Diag = .{};
+    return ai.complete(services.io(), gpa, arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } }, &diag);
+}
+
+/// The built-in proofread prompt, for dictation.
+pub fn proofread(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const system = (try ai.builtinPrompt(arena, "proofread", null, .balanced)).?;
+    var diag: ai.Diag = .{};
+    return ai.complete(services.io(), gpa, arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } }, &diag);
+}
+
+/// Dictation's delivery: `output` on the clipboard, `label`'s window hidden
+/// (focus goes back to the app underneath), pasted there, and the previous
+/// clipboard back after the restore delay. False when synthetic input isn't
+/// available: the text then stays on the clipboard.
+pub fn pasteFromWindow(label: []const u8, output: []const u8, s: Settings) !bool {
+    const prev = readClipboard();
+    oriel.clipboard.writeText(output) catch |err| {
+        prev.deinit();
+        return err;
+    };
+    if (!useSynthetic(s)) {
+        prev.deinit();
+        return false;
+    }
+    const Hide = struct {
+        fn run(l: []const u8) void {
+            if (App.getWindow(l)) |w| w.hide();
+        }
+    };
+    App.runOnMain(label, Hide.run);
+    services.io().sleep(.fromMilliseconds(150), .awake) catch {};
+    if (!oriel.input.available) return false;
+    oriel.input.paste() catch |err| {
+        log.warn("dictation: paste failed ({s}); the text is on the clipboard", .{@errorName(err)});
+        prev.deinit();
+        return false;
+    };
+    log.info("dictation: {d} chars pasted; the previous clipboard comes back in {d} ms", .{ output.len, s.restoreDelayMs });
+    const t = std.Thread.spawn(.{}, restoreSnapshot, .{ prev, s.restoreDelayMs }) catch {
+        prev.deinit();
+        return true;
+    };
+    t.detach();
+    return true;
+}
+
+/// The result stays in the menu (with Copy): nothing pasted, the clipboard
+/// untouched, e.g. for text selected in something read-only.
+fn showResult(output: []const u8) ProcessResult {
+    log.info("deliver: {d} chars shown in the menu", .{output.len});
+    return .{ .output = output, .pasted = false, .manual = false, .shown = true };
+}
+
+/// Put the result on the clipboard, paste it into the app underneath (hide
+/// the menu first so it gets the keystroke), then restore what the
+/// clipboard held before.
+fn deliver(output: []const u8, s: Settings) !ProcessResult {
+    oriel.clipboard.writeText(output) catch |err| {
+        log.warn("deliver: writing the clipboard failed: {s}", .{@errorName(err)});
+        return oriel.ipc.fail("Could not write the clipboard ({s}).", .{@errorName(err)});
+    };
+    // Android has no synthetic input: the result is copied (and shown).
+    if (!oriel.input.available or !useSynthetic(s)) {
+        log.info("deliver: {d} chars on the clipboard (manual mode: paste with Ctrl+V)", .{output.len});
+        return .{ .output = output, .pasted = false, .manual = true };
+    }
+
+    App.runOnMain({}, struct {
+        fn hide(_: void) void {
+            if (App.getWindow("main")) |w| w.hide();
+        }
+    }.hide);
+    services.io().sleep(.fromMilliseconds(150), .awake) catch {};
+    oriel.input.paste() catch |err| {
+        log.warn("paste failed ({s}); the result is on the clipboard", .{@errorName(err)});
+        return .{ .output = output, .pasted = false, .manual = true };
+    };
+    log.info("deliver: {d} chars on the clipboard, Ctrl+V sent; the previous clipboard comes back in {d} ms", .{ output.len, s.restoreDelayMs });
+
+    // Restore after the target app has read the clipboard. The snapshot is
+    // taken now: a new trigger during the delay must not replace it.
+    state_mutex.lockUncancelable(services.io());
+    const snap = snapshot;
+    snapshot = .empty;
+    state_mutex.unlock(services.io());
+    const t = std.Thread.spawn(.{}, restoreSnapshot, .{ snap, s.restoreDelayMs }) catch {
+        snap.deinit();
+        return .{ .output = output, .pasted = true, .manual = false };
+    };
+    t.detach();
+    return .{ .output = output, .pasted = true, .manual = false };
+}
+
+fn restoreSnapshot(snap: Content, delay_ms: u64) void {
+    defer snap.deinit();
+    services.io().sleep(.fromMilliseconds(@intCast(@min(delay_ms, 60_000))), .awake) catch {};
+    log.info("deliver: previous clipboard restored ({s})", .{@tagName(snap)});
+    switch (snap) {
+        .empty => {},
+        .text => |t| oriel.clipboard.writeText(t) catch |err| log.warn("restore clipboard: {s}", .{@errorName(err)}),
+        .image => |png| oriel.clipboard.writeImage(png) catch |err| log.warn("restore clipboard image: {s}", .{@errorName(err)}),
+    }
+}
+
+// ---- the trigger (hotkey / tray / --trigger) -------------------------------------------
+
+/// Snapshot the clipboard, copy the selection, then show the menu. Runs on
+/// its own thread: clipboard reads and the copy delay must not block the UI.
+pub fn triggerMenuFlow() void {
+    const t = std.Thread.spawn(.{}, triggerWorker, .{}) catch |err| {
+        log.err("trigger: {s}", .{@errorName(err)});
+        return;
+    };
+    t.detach();
+}
+
+fn triggerWorker() void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const s = services.context.?.shared.get(services.io(), arena_state.allocator()) catch Settings{};
+    waitForInputProbe();
+
+    if (useSynthetic(s)) {
+        replace(&snapshot, readClipboard());
+        if (oriel.input.available) oriel.input.copy() catch |err| log.warn("synthetic copy failed: {s}", .{@errorName(err)});
+        services.io().sleep(.fromMilliseconds(80), .awake) catch {};
+    } else {
+        replace(&snapshot, .empty);
+    }
+    replace(&current_input, .empty);
+
+    App.runOnMain({}, struct {
+        fn show(_: void) void {
+            windows.showWindow("main", true);
+            events.emitTo("main", .@"ghostpen://show", .{}) catch {};
+        }
+    }.show);
+}
+
+/// The clipboard now: text when there is some, else an image; empty when
+/// neither (read errors are ignored: the trigger's snapshot is best effort).
+fn readClipboard() Content {
+    return readClipboardChecked() catch .empty;
+}
+
+/// Like `readClipboard`, but an error when the clipboard can't be read at all.
+fn readClipboardChecked() !Content {
+    var text_err: ?anyerror = null;
+    if (oriel.clipboard.readText(gpa)) |text| {
+        // An image offered as text (an X11 owner that serves its data for any
+        // target, e.g. xclip) arrives as binary: that's not text.
+        if (std.mem.trim(u8, text, " \t\r\n").len > 0 and isText(text)) return .{ .text = text };
+        gpa.free(text);
+    } else |err| text_err = err;
+    if (oriel.clipboard.readImage(gpa)) |maybe| {
+        if (maybe) |png| return .{ .image = png };
+    } else |err| if (text_err != null) return err;
+    return .empty;
+}
+
+/// Valid UTF-8 without control characters other than tab and line breaks
+/// (binary data that GTK turned into "text" keeps its control bytes).
+fn isText(bytes: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(bytes)) return false;
+    for (bytes) |c| switch (c) {
+        '\t', '\n', '\r' => {},
+        0...8, 11, 12, 14...31, 127 => return false,
+        else => {},
+    };
+    return true;
+}
+
+test isText {
+    try std.testing.expect(isText("teh quick brown fox"));
+    try std.testing.expect(isText("año · 日本"));
+    try std.testing.expect(!isText("\x89PNG\r\n\x1a\n"));
+    try std.testing.expect(!isText("a\x00b"));
+    // What GTK makes of a PNG served as text.
+    try std.testing.expect(!isText("\\89PNG\r\n\x1a\n"));
+    try std.testing.expect(isText("line one\r\n\tindented"));
+}
+
+/// The page's message for an image `image.fitWithin` refused or could not read.
+fn imageFail(err: anyerror) error{CommandFailed} {
+    return switch (err) {
+        error.ImageTooLarge => oriel.ipc.fail("The image is too large (over {d} megapixels).", .{image.max_pixels / 1_000_000}),
+        else => oriel.ipc.fail("Could not read the image ({s}).", .{@errorName(err)}),
+    };
+}
+
+fn selectionText(arena: std.mem.Allocator) ![]const u8 {
+    {
+        state_mutex.lockUncancelable(services.io());
+        defer state_mutex.unlock(services.io());
+        switch (current_input) {
+            .text => |t| return arena.dupe(u8, t),
+            .image => return oriel.ipc.fail("An image is selected: extract its text first.", .{}),
+            .empty => {},
+        }
+    }
+    const text = oriel.clipboard.readText(gpa) catch |err| return oriel.ipc.fail("Could not read the clipboard ({s}).", .{@errorName(err)});
+    defer gpa.free(text);
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return oriel.ipc.fail("Nothing selected: highlight some text, then trigger GhostPen.", .{});
+    return arena.dupe(u8, text);
+}
+
+pub fn probeInput() void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    defer input_probed.store(true, .release);
+    if (!oriel.input.available) return;
+    const check = oriel.input.check(arena.allocator(), .{ .io = services.io(), .icon_png = app.build.icon.? }) catch return;
+    input_available.store(check.ok, .release);
+    if (!check.ok) log.info("synthetic input unavailable ({s}): manual-copy mode", .{check.detail});
+}
+
+/// The clipboard's text, when there is any (the summary window's link
+/// box prefills from it: the URL is usually just copied).
+pub fn clipboard_text(arena: std.mem.Allocator) ![]const u8 {
+    const t = oriel.clipboard.readText(gpa) catch return "";
+    defer gpa.free(t);
+    return arena.dupe(u8, t);
+}
+
+/// The clipboard (after the trigger's copy): text first, then an image.
+pub fn get_selection(arena: std.mem.Allocator) !SelectionInfo {
+    const content = readClipboardChecked() catch |err| return oriel.ipc.fail("Could not read the clipboard ({s}).", .{@errorName(err)});
+    errdefer content.deinit();
+    const info: SelectionInfo = switch (content) {
+        .empty => .{ .kind = "empty" },
+        .text => |t| .{ .kind = "text", .text = try arena.dupe(u8, t) },
+        .image => |png| blk: {
+            const size = image.pngSize(png) orelse image.Size{ .width = 0, .height = 0 };
+            const thumb = image.fitWithin(gpa, png, 512) catch |err| return imageFail(err);
+            defer gpa.free(thumb);
+            const uri = try image.dataUri(gpa, thumb);
+            defer gpa.free(uri);
+            break :blk .{ .kind = "image", .preview = try arena.dupe(u8, uri), .width = size.width, .height = size.height };
+        },
+    };
+    replace(&current_input, content);
+    return info;
+}
+
+/// OCR of the selected image through the vision model; the text becomes
+/// the working selection.
+pub fn extract_image_text(arena: std.mem.Allocator) ![]const u8 {
+    const cancellation = local_llm.Cancellation.snapshot(&menu_cancel);
+    try acquireBusy();
+    defer services.context.?.busy.store(false, .release);
+    const s = try services.context.?.shared.get(services.io(), arena);
+
+    state_mutex.lockUncancelable(services.io());
+    const png: ?[]u8 = switch (current_input) {
+        .image => |p| arena.dupe(u8, p) catch null,
+        else => null,
+    };
+    state_mutex.unlock(services.io());
+    const src = png orelse return oriel.ipc.fail("No image selected.", .{});
+
+    const scaled = image.fitWithin(gpa, src, s.ocr.maxDimension) catch |err| return imageFail(err);
+    defer gpa.free(scaled);
+    var profile = s.activeProfile();
+    if (s.ocr.modelOverride.len > 0) profile.model = s.ocr.modelOverride;
+    const system = if (std.mem.trim(u8, s.ocr.systemPrompt, " \t\r\n").len > 0) s.ocr.systemPrompt else ai.ocr_system_prompt;
+
+    // Report what's happening now: with no event the menu sits on
+    // "Starting…" for the whole (non-streamed) OCR request.
+    _ = emitFirstProgress(profile);
+
+    var diag: ai.Diag = .{};
+    const text = ai.complete(services.io(), gpa, arena, .{
+        .cancellation = cancellation,
+        .profile = profile,
+        .system = system,
+        .user = .{ .image_with_text = .{ .text = ai.ocr_user_text, .png = scaled } },
+    }, &diag) catch |err| switch (err) {
+        error.AiFailed => return if (std.mem.startsWith(u8, diag.message, "API 4"))
+            oriel.ipc.fail("The active model may not support images (try a vision model like gemma4:e4b). {s}", .{diag.message})
+        else
+            oriel.ipc.fail("{s}", .{diag.message}),
+        else => return err,
+    };
+    replace(&current_input, .{ .text = try gpa.dupe(u8, text) });
+    return text;
+}
+
+pub fn copy_text(_: std.mem.Allocator, args: struct { text: []const u8 }) !void {
+    oriel.clipboard.writeText(args.text) catch |err| return oriel.ipc.fail("Could not write the clipboard ({s}).", .{@errorName(err)});
+}
+
+/// Paste a result the user read in the menu (after Shift+action): put it
+/// on the clipboard and send Ctrl+V to the app underneath, like a normal
+/// action would have done right away.
+pub fn paste_result(arena: std.mem.Allocator, args: struct { text: []const u8 }) !ProcessResult {
+    try acquireBusy();
+    defer services.context.?.busy.store(false, .release);
+    const s = try services.context.?.shared.get(services.io(), arena);
+    return deliver(args.text, s);
+}
+
+/// `show`: keep the result in the menu (Shift+action) instead of pasting
+/// it over the selection; also when Settings say "show".
+pub fn process_ai_action(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, show: bool = false }) !ProcessResult {
+    try acquireBusy();
+    defer services.context.?.busy.store(false, .release);
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const text = try selectionText(arena);
+    log.info("action {s}{s}{s} ({s}) on {d} chars", .{ args.action, if (args.targetLang != null) " → " else "", args.targetLang orelse "", args.level orelse "balanced", text.len });
+    const r = try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
+    const output = try completeWithProgress(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = text } });
+    if (args.show or s.showResults()) return showResult(output);
+    return deliver(output, s);
+}
+
+pub fn process_ai_custom(arena: std.mem.Allocator, args: struct { instruction: []const u8, show: bool = false }) !ProcessResult {
+    try acquireBusy();
+    defer services.context.?.busy.store(false, .release);
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const text = try selectionText(arena);
+    const system = try ai.instructionPrompt(arena, args.instruction);
+    const output = try completeWithProgress(arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } });
+    if (args.show or s.showResults()) return showResult(output);
+    return deliver(output, s);
+}
+
+/// Playground: transform text directly, no clipboard.
+pub fn process_text(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, text: []const u8 }) ![]const u8 {
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const r = try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
+    return complete(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = args.text } });
+}
+
+/// Streaming variant: `ghostpen://chunk` per delta, then `done` (the
+/// final text, which replaces the chunks) or `error`, to the Playground.
+/// `instruction` (the Playground's prompt bar) replaces the action with a
+/// freeform one, like the menu's process_ai_custom.
+pub fn process_text_stream(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, text: []const u8, instruction: ?[]const u8 = null }) !void {
+    const s = try services.context.?.shared.get(services.io(), arena);
+    const r: Resolved = if (args.instruction) |ins|
+        .{ .profile = s.activeProfile(), .system = try ai.instructionPrompt(arena, ins) }
+    else
+        try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
+    const Emit = struct {
+        fn chunk(_: void, delta: []const u8) void {
+            events.emitTo(windows.windowFor("playground"), .@"ghostpen://chunk", delta) catch {};
+        }
+    };
+    var diag: ai.Diag = .{};
+    const final = ai.completeStream(services.io(), gpa, arena, .{ .req = .{ .profile = r.profile, .system = r.system, .user = .{ .text = args.text } }, .diag = &diag }, {}, Emit.chunk) catch |err| {
+        const msg = if (err == error.AiFailed) diag.message else @errorName(err);
+        events.emitTo(windows.windowFor("playground"), .@"ghostpen://error", msg) catch {};
+        return;
+    };
+    events.emitTo(windows.windowFor("playground"), .@"ghostpen://done", final) catch {};
+}
+
+// ---- Summarize a link ----
+
+/// The menu closed without pasting (Escape, Close, a cancelled or failed
+/// action): put back what the clipboard held before the trigger's copy,
+/// unless the clipboard changed since (the user copied something else).
+pub fn menu_dismissed(_: std.mem.Allocator) void {
+    state_mutex.lockUncancelable(services.io());
+    const snap = snapshot;
+    snapshot = .empty;
+    const copied: ?[]u8 = switch (current_input) {
+        .text => |t| gpa.dupe(u8, t) catch null,
+        else => null,
+    };
+    state_mutex.unlock(services.io());
+    defer if (copied) |c| gpa.free(c);
+    if (snap == .empty) return;
+    const still_selection = blk: {
+        const now = oriel.clipboard.readText(gpa) catch break :blk false;
+        defer gpa.free(now);
+        // An image selection has no text to compare: the clipboard then holds no text.
+        break :blk if (copied) |c| std.mem.eql(u8, now, c) else std.mem.trim(u8, now, " \t\r\n").len == 0;
+    };
+    if (!still_selection) {
+        snap.deinit();
+        return;
+    }
+    restoreSnapshot(snap, 0);
+}
+
+var menu_cancel: std.atomic.Value(u64) = .init(0);
+pub var summary_cancel: std.atomic.Value(u64) = .init(0);
+
+/// Cancel only the request that belongs to the window issuing Stop.
+pub fn cancel_ai(_: std.mem.Allocator, args: struct { scope: enum { menu, summary } = .menu }) void {
+    local_llm.cancelScoped(services.io(), switch (args.scope) {
+        .menu => &menu_cancel,
+        .summary => &summary_cancel,
+    });
+}
+
+pub fn inputAvailable() bool {
+    return input_available.load(.acquire);
+}

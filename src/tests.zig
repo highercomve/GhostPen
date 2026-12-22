@@ -1,6 +1,11 @@
 test {
     _ = @import("gguf_context.zig");
     _ = @import("ai.zig");
+    _ = @import("cli.zig");
+    _ = @import("main.zig");
+    _ = @import("updates.zig");
+    _ = @import("text.zig");
+    _ = @import("child_guard.zig");
     _ = @import("ai_stream.zig");
     _ = @import("settings.zig");
     _ = @import("store.zig");
@@ -8,18 +13,29 @@ test {
     _ = @import("models.zig");
     _ = @import("chat_format.zig");
     _ = @import("local_llm.zig");
+    _ = @import("runner_diagnostics.zig");
     _ = @import("llm_helper.zig");
+    _ = @import("llm_runner.zig");
+    _ = @import("llm_embedder.zig");
+    _ = @import("llm_fit.zig");
+    _ = @import("llm_engine.zig");
     _ = @import("llm_models.zig");
     _ = @import("stt_server.zig");
     _ = @import("model_server.zig");
+    _ = @import("model_discovery.zig");
     _ = @import("web_page.zig");
+    _ = @import("http_timeout.zig");
     _ = @import("web_tags.zig");
     _ = @import("web_document.zig");
+    _ = @import("app_actions.zig");
     _ = @import("pdf.zig");
     _ = @import("tts.zig");
     _ = @import("wav.zig");
     _ = @import("meeting_store.zig");
     _ = @import("meetings.zig");
+    _ = @import("meeting_ai.zig");
+    _ = @import("meeting_timing.zig");
+    _ = @import("model_chat_request.zig");
     _ = @import("captions.zig");
     _ = @import("voices.zig");
 }

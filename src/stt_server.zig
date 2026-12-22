@@ -41,7 +41,7 @@
 //! `ffmpeg`, which must be installed.
 
 const std = @import("std");
-const main = @import("main.zig");
+const services = @import("app_services.zig");
 const models = @import("models.zig");
 const model_server = @import("model_server.zig");
 const tts = @import("tts.zig");
@@ -82,7 +82,7 @@ pub fn maybeStart(io: std.Io, env: *const std.process.Environ.Map) void {
     else blk: {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const s = main.shared.get(io, arena.allocator()) catch break :blk (gpa.dupe(u8, "127.0.0.1:8771") catch return);
+        const s = services.context.?.shared.get(io, arena.allocator()) catch break :blk (gpa.dupe(u8, "127.0.0.1:8771") catch return);
         break :blk std.fmt.allocPrint(gpa, "{s}:{d}", .{ s.server.host, s.server.port }) catch return;
     };
     config = .{
@@ -128,7 +128,7 @@ pub fn modelOverride() ?[]const u8 {
 /// The model to serve now: the override, else the live captions setting.
 fn currentModel(arena: std.mem.Allocator) []const u8 {
     if (config.model_override) |m| return m;
-    const s = main.shared.get(main.io, arena) catch return "base";
+    const s = services.context.?.shared.get(services.io(), arena) catch return "base";
     return s.captions.model;
 }
 
@@ -304,75 +304,112 @@ fn admit(counter: *std.atomic.Value(u32), max: u32) bool {
     return false;
 }
 
+const GetRoute = enum { health, models, props, slots, metrics };
+const get_routes = std.StaticStringMap(GetRoute).initComptime(.{
+    .{ "/health", .health },
+    .{ "/v1/models", .models },
+    .{ "/props", .props },
+    .{ "/slots", .slots },
+    .{ "/metrics", .metrics },
+});
+
+const PostRoute = enum { unload, embeddings, chat, speak, speech, transcriptions };
+const post_routes = std.StaticStringMap(PostRoute).initComptime(.{
+    .{ "/unload", .unload },
+    .{ "/v1/embeddings", .embeddings },
+    .{ "/v1/chat/completions", .chat },
+    .{ "/speak", .speak },
+    .{ "/v1/audio/speech", .speech },
+    .{ "/v1/audio/transcriptions", .transcriptions },
+});
+
 fn handle(io: std.Io, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
-    // A POST with neither Content-Length nor chunked encoding has no body,
-    // but std.http.Server's respond would read one until the client hangs up
-    // (`curl -X POST .../unload` never got an answer): answer and close.
+    // A bodyless POST without a length must close so respond doesn't wait for EOF.
     if (request.head.method.requestHasBody() and request.head.content_length == null and request.head.transfer_encoding == .none)
         request.head.keep_alive = false;
     const path = if (std.mem.indexOfScalar(u8, request.head.target, '?')) |q| request.head.target[0..q] else request.head.target;
-    const reply: Reply = if (refusal(request)) |r| blk: {
+    const reply = if (refusal(request)) |r| blk: {
         request.head.keep_alive = false; // its body is unread
         break :blk r;
-    } else if (std.mem.eql(u8, path, "/health") and request.head.method == .GET)
-        textReply(.ok, "ok")
-    else if (std.mem.eql(u8, path, "/v1/models") and request.head.method == .GET)
-        .{ .body = try modelsBody(arena) }
-    else if (std.mem.eql(u8, path, "/props") and request.head.method == .GET)
-        try model_server.propsReply(arena)
-    else if (std.mem.eql(u8, path, "/slots") and request.head.method == .GET)
-        try model_server.slotsReply(arena)
-    else if (std.mem.eql(u8, path, "/metrics") and request.head.method == .GET)
-        try model_server.metricsReply(io, arena)
-    else if (std.mem.eql(u8, path, "/unload") and request.head.method == .POST) switch (try readJsonBody(io, arena, request)) {
-        .data => |body| try model_server.unloadReply(io, arena, body),
-        .refused => |r| r,
-    } else if (std.mem.eql(u8, path, "/v1/embeddings") and request.head.method == .POST) blk: {
-        if (!admit(&embed_queued, max_queued)) break :blk busy(arena, request, "busy: too many embedding requests waiting, retry later");
-        defer _ = embed_queued.fetchSub(1, .acq_rel);
-        break :blk switch (try readJsonBody(io, arena, request)) {
-            .data => |body| try model_server.embeddingsReply(io, arena, body),
-            .refused => |r| r,
-        };
-    } else if (std.mem.eql(u8, path, "/v1/chat/completions") and request.head.method == .POST) blk: {
-        if (!admit(&chat_queued, max_queued)) break :blk busy(arena, request, "busy: too many chat requests waiting, retry later");
-        defer _ = chat_queued.fetchSub(1, .acq_rel);
-        break :blk switch (try readJsonBody(io, arena, request)) {
-            .data => |body| (try model_server.chatReply(io, arena, request, body)) orelse return, // streamed
-            .refused => |r| r,
-        };
-    } else if (std.mem.eql(u8, path, "/speak") and request.head.method == .POST) blk: {
-        if (!admit(&speak_queued, max_queued)) break :blk busy(arena, request, "busy: too much waiting to be said, retry later");
-        defer _ = speak_queued.fetchSub(1, .acq_rel);
-        break :blk switch (try readJsonBody(io, arena, request)) {
-            .data => |body| try speakReply(arena, body),
-            .refused => |r| r,
-        };
-    } else if (std.mem.eql(u8, path, "/v1/audio/speech") and request.head.method == .POST) blk: {
-        if (!admit(&speech_queued, max_queued)) break :blk busy(arena, request, "busy: too many speech requests waiting, retry later");
-        defer _ = speech_queued.fetchSub(1, .acq_rel);
-        break :blk switch (try readJsonBody(io, arena, request)) {
-            .data => |body| try speechReply(arena, body),
-            .refused => |r| r,
-        };
-    } else if (std.mem.eql(u8, path, "/v1/audio/transcriptions") and request.head.method == .POST) blk: {
-        // Each request can hold hundreds of MB (the upload and its PCM) while
-        // it waits for the one whisper model: a few at a time.
-        if (!admit(&active, max_active)) {
-            request.head.keep_alive = false; // the unread body: close the connection
-            break :blk textReply(.service_unavailable, "busy: too many transcriptions at once, retry later");
-        }
-        defer _ = active.fetchSub(1, .acq_rel);
-        break :blk transcriptionReply(io, arena, request) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => textReply(.internal_server_error, @errorName(err)),
-        };
-    } else textReply(.not_found, "not found");
+    } else (try dispatch(io, arena, request, path)) orelse return; // streamed
     try request.respond(reply.body, .{
         .status = reply.status,
         .keep_alive = request.head.keep_alive,
         .extra_headers = &.{.{ .name = "content-type", .value = reply.content_type }},
     });
+}
+
+fn dispatch(io: std.Io, arena: std.mem.Allocator, request: *std.http.Server.Request, path: []const u8) !?Reply {
+    switch (request.head.method) {
+        .GET => if (get_routes.get(path)) |route| return switch (route) {
+            .health => textReply(.ok, "ok"),
+            .models => .{ .body = try modelsBody(arena) },
+            .props => try model_server.propsReply(arena),
+            .slots => try model_server.slotsReply(arena),
+            .metrics => try model_server.metricsReply(io, arena),
+        },
+        .POST => if (post_routes.get(path)) |route| return postReply(io, arena, request, route),
+        else => {},
+    }
+    return textReply(.not_found, "not found");
+}
+
+const Queue = struct {
+    counter: *std.atomic.Value(u32),
+    busy_message: []const u8,
+};
+
+fn requestQueue(route: PostRoute) ?Queue {
+    return switch (route) {
+        .embeddings => .{ .counter = &embed_queued, .busy_message = "busy: too many embedding requests waiting, retry later" },
+        .chat => .{ .counter = &chat_queued, .busy_message = "busy: too many chat requests waiting, retry later" },
+        .speak => .{ .counter = &speak_queued, .busy_message = "busy: too much waiting to be said, retry later" },
+        .speech => .{ .counter = &speech_queued, .busy_message = "busy: too many speech requests waiting, retry later" },
+        .unload, .transcriptions => null,
+    };
+}
+
+fn postReply(io: std.Io, arena: std.mem.Allocator, request: *std.http.Server.Request, route: PostRoute) !?Reply {
+    if (route == .transcriptions) return try transcribeRequest(io, arena, request);
+    const queue = requestQueue(route);
+    if (queue) |q| {
+        if (!admit(q.counter, max_queued)) return busy(arena, request, q.busy_message);
+    }
+    defer if (queue) |q| {
+        _ = q.counter.fetchSub(1, .acq_rel);
+    };
+    const body = switch (try readJsonBody(io, arena, request)) {
+        .data => |data| data,
+        .refused => |reply| return reply,
+    };
+    return switch (route) {
+        .unload => try model_server.unloadReply(io, arena, body),
+        .embeddings => try model_server.embeddingsReply(io, arena, body),
+        .chat => try model_server.chatReply(io, arena, request, body),
+        .speak => try speakReply(arena, body),
+        .speech => try speechReply(arena, body),
+        .transcriptions => unreachable,
+    };
+}
+
+fn transcribeRequest(io: std.Io, arena: std.mem.Allocator, request: *std.http.Server.Request) !Reply {
+    // Each queued upload and its PCM can hold hundreds of MB.
+    if (!admit(&active, max_active)) {
+        request.head.keep_alive = false;
+        return textReply(.service_unavailable, "busy: too many transcriptions at once, retry later");
+    }
+    defer _ = active.fetchSub(1, .acq_rel);
+    return transcriptionReply(io, arena, request) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => textReply(.internal_server_error, @errorName(err)),
+    };
+}
+
+test "HTTP route matching preserves methods and exact paths" {
+    try std.testing.expectEqual(GetRoute.models, get_routes.get("/v1/models").?);
+    try std.testing.expect(post_routes.get("/v1/models") == null);
+    try std.testing.expect(get_routes.get("/v1/models/") == null);
+    try std.testing.expectEqual(PostRoute.transcriptions, post_routes.get("/v1/audio/transcriptions").?);
 }
 
 /// A 503 before the body is read (the connection closes).
@@ -440,13 +477,17 @@ fn speechReply(arena: std.mem.Allocator, body: []const u8) !Reply {
     // The OpenAI model names ("tts-1") mean nothing here; a Kokoro model id does.
     const model = if (a.model) |m| (if (tts.knownModel(m)) m else "") else "";
 
-    const audio = tts.synthesize(gpa, .{
+    return synthesizeSpeech(arena, .{
         .text = text,
         .lang = std.mem.trim(u8, a.lang orelse "", " "),
         .voice = speechVoice(a.voice orelse ""),
         .model = model,
         .speed = speed,
-    }, .log) catch |err| {
+    }, pcm);
+}
+
+fn synthesizeSpeech(arena: std.mem.Allocator, req: tts.Request, pcm: bool) !Reply {
+    const audio = tts.synthesize(gpa, req, .log) catch |err| {
         log.warn("speech: {s}", .{@errorName(err)});
         return switch (err) {
             error.NothingToSay => model_server.errorReply(.bad_request, tts.speakMessage(err), arena),
@@ -587,6 +628,27 @@ fn transcriptionReply(io: std.Io, arena: std.mem.Allocator, request: *std.http.S
     };
     request.head.keep_alive = keep_alive;
 
+    const upload = try readUpload(arena, body, boundary);
+    const data = upload.audio orelse return badRequest("missing 'file' field");
+    const samples = decodeToPcm16k(io, arena, data) catch |err| return switch (err) {
+        error.OutOfMemory => err,
+        error.StreamTooLong => textReply(.payload_too_large, "the audio is too long (3 hours at most)"),
+        else => .{
+            .status = .bad_request,
+            .body = try std.fmt.allocPrint(arena, "audio decode failed: {s} (is ffmpeg installed?)", .{@errorName(err)}),
+            .content_type = "text/plain; charset=utf-8",
+        },
+    };
+    const model = currentModel(arena);
+    const transcript = try models.transcribeSegments(io, gpa, arena, .{ .id = model, .samples = samples, .language = upload.language });
+    const duration = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(models.sample_rate));
+
+    return renderTranscript(arena, transcript, duration, upload.format);
+}
+
+const Upload = struct { audio: ?[]const u8, language: []const u8, format: []const u8 };
+
+fn readUpload(arena: std.mem.Allocator, body: []const u8, boundary: []const u8) !Upload {
     var audio: ?[]const u8 = null;
     var language: []const u8 = config.language;
     var format: []const u8 = "json";
@@ -602,20 +664,10 @@ fn transcriptionReply(io: std.Io, arena: std.mem.Allocator, request: *std.http.S
             if (v.len > 0) format = try std.ascii.allocLowerString(arena, v);
         }
     }
-    const data = audio orelse return badRequest("missing 'file' field");
-    const samples = decodeToPcm16k(io, arena, data) catch |err| return switch (err) {
-        error.OutOfMemory => err,
-        error.StreamTooLong => textReply(.payload_too_large, "the audio is too long (3 hours at most)"),
-        else => .{
-            .status = .bad_request,
-            .body = try std.fmt.allocPrint(arena, "audio decode failed: {s} (is ffmpeg installed?)", .{@errorName(err)}),
-            .content_type = "text/plain; charset=utf-8",
-        },
-    };
-    const model = currentModel(arena);
-    const transcript = try models.transcribeSegments(io, gpa, arena, model, samples, language, false);
-    const duration = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(models.sample_rate));
+    return .{ .audio = audio, .language = language, .format = format };
+}
 
+fn renderTranscript(arena: std.mem.Allocator, transcript: models.Transcript, duration: f64, format: []const u8) !Reply {
     if (std.mem.eql(u8, format, "text")) return .{ .body = try transcript.text(arena), .content_type = "text/plain; charset=utf-8" };
     if (std.mem.eql(u8, format, "srt")) return .{ .body = try subtitles(arena, transcript.segments, .srt), .content_type = "application/x-subrip" };
     if (std.mem.eql(u8, format, "vtt")) return .{ .body = try subtitles(arena, transcript.segments, .vtt), .content_type = "text/vtt" };
@@ -683,7 +735,7 @@ const Multipart = struct {
 
 /// Any audio ffmpeg reads → 16 kHz mono f32 (what whisper takes).
 fn decodeToPcm16k(io: std.Io, arena: std.mem.Allocator, bytes: []const u8) ![]const f32 {
-    var child = try std.process.spawn(io, .{
+    var tree = try @import("process_tree.zig").spawn(io, .{
         // Only the pipe: an uploaded playlist or concat file can't make
         // ffmpeg open local files or URLs.
         .argv = &.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1" },
@@ -692,6 +744,8 @@ fn decodeToPcm16k(io: std.Io, arena: std.mem.Allocator, bytes: []const u8) ![]co
         .stderr = .ignore,
         .create_no_window = true,
     });
+    defer tree.deinit(io);
+    const child = &tree.child;
     // Feed stdin from another thread: ffmpeg's full stdout pipe would
     // otherwise block it while we block on its stdin.
     const Feed = struct {
@@ -704,7 +758,7 @@ fn decodeToPcm16k(io: std.Io, arena: std.mem.Allocator, bytes: []const u8) ![]co
     child.stdin = null; // closed by the feeder
     const feeder = std.Thread.spawn(.{}, Feed.run, .{ io, stdin, bytes }) catch |err| {
         stdin.close(io);
-        child.kill(io);
+        tree.stop();
         return err;
     };
     var buf: [64 * 1024]u8 = undefined;
@@ -716,12 +770,12 @@ fn decodeToPcm16k(io: std.Io, arena: std.mem.Allocator, bytes: []const u8) ![]co
     r.interface.appendRemainingAligned(arena, .@"4", &pcm, .limited(models.max_samples * @sizeOf(f32))) catch |err| {
         // Kill first: ffmpeg blocked on a full stdout would keep the feeder
         // blocked on its stdin, and the join would never return.
-        child.kill(io);
+        tree.stop();
         feeder.join();
         return err;
     };
     feeder.join();
-    const term = try child.wait(io);
+    const term = try tree.wait(io, .none);
     if (term != .exited or term.exited != 0) return error.FfmpegFailed;
     const n = pcm.items.len / 4;
     const samples: []f32 = @as([*]f32, @ptrCast(pcm.items.ptr))[0..n];

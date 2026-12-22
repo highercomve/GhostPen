@@ -610,26 +610,38 @@ pub fn groupNotes(arena: std.mem.Allocator, notes: []const []const u8, budget: u
 /// An edit from the page (not trusted): speakers unique and named, every
 /// line's speaker one of them, times finite and in order, sizes sane.
 pub fn check(m: Meeting) !void {
-    if (m.title.len > 200 or m.summary.len > 256 * 1024 or m.notes.len > 500) return error.InvalidMeeting;
-    for (m.notes, 0..) |n, i| {
-        if (n.id.len == 0 or n.id.len > 32 or n.prompt.len == 0 or n.prompt.len > 4000 or n.answer.len > 256 * 1024) return error.InvalidMeeting;
-        for (m.notes[0..i]) |o| if (std.mem.eql(u8, o.id, n.id)) return error.InvalidMeeting;
-    }
+    if (m.title.len > 200 or m.summary.len > 256 * 1024) return error.InvalidMeeting;
+    try checkNotes(m.notes);
     if (m.speakers.len > 64 or m.segments.len > 200_000 or m.final.len > 200_000) return error.InvalidMeeting;
-    for (m.speakers, 0..) |sp, i| {
+    try checkSpeakers(m.speakers);
+    for (m.segments) |segment| try checkSegment(segment, m.speakers);
+    for (m.final) |segment| try checkSegment(segment, m.speakers);
+}
+
+fn checkNotes(notes: []const Note) !void {
+    if (notes.len > 500) return error.InvalidMeeting;
+    for (notes, 0..) |n, i| {
+        if (n.id.len == 0 or n.id.len > 32 or n.prompt.len == 0 or n.prompt.len > 4000 or n.answer.len > 256 * 1024) return error.InvalidMeeting;
+        for (notes[0..i]) |o| if (std.mem.eql(u8, o.id, n.id)) return error.InvalidMeeting;
+    }
+}
+
+fn checkSpeakers(speakers: []const Speaker) !void {
+    for (speakers, 0..) |sp, i| {
         if (sp.id.len == 0 or sp.id.len > 32 or sp.name.len == 0 or sp.name.len > 80) return error.InvalidMeeting;
         if (sp.embedding.len > 1024) return error.InvalidMeeting;
         for (sp.embedding) |x| if (!std.math.isFinite(x)) return error.InvalidMeeting;
-        for (m.speakers[0..i]) |o| if (std.mem.eql(u8, o.id, sp.id)) return error.InvalidMeeting;
+        for (speakers[0..i]) |o| if (std.mem.eql(u8, o.id, sp.id)) return error.InvalidMeeting;
     }
-    for ([_][]const Segment{ m.segments, m.final }) |segs| for (segs) |seg| {
-        if (!std.math.isFinite(seg.start) or !std.math.isFinite(seg.end) or seg.start < 0 or seg.end < seg.start) return error.InvalidMeeting;
-        if (seg.text.len > 64 * 1024 or seg.words.len > 4096) return error.InvalidMeeting;
-        for (seg.words) |w| if (!std.math.isFinite(w.start) or !std.math.isFinite(w.end) or w.text.len > 256) return error.InvalidMeeting;
-        var known = false;
-        for (m.speakers) |sp| known = known or std.mem.eql(u8, sp.id, seg.speaker);
-        if (!known) return error.InvalidMeeting;
-    };
+}
+
+fn checkSegment(seg: Segment, speakers: []const Speaker) !void {
+    if (!std.math.isFinite(seg.start) or !std.math.isFinite(seg.end) or seg.start < 0 or seg.end < seg.start) return error.InvalidMeeting;
+    if (seg.text.len > 64 * 1024 or seg.words.len > 4096) return error.InvalidMeeting;
+    for (seg.words) |w| if (!std.math.isFinite(w.start) or !std.math.isFinite(w.end) or w.text.len > 256) return error.InvalidMeeting;
+    var known = false;
+    for (speakers) |sp| known = known or std.mem.eql(u8, sp.id, seg.speaker);
+    if (!known) return error.InvalidMeeting;
 }
 
 /// Where to end a transcription window of `samples` (whose last part, from

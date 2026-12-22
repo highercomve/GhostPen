@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const oriel = @import("oriel");
-const main = @import("main.zig");
+const services = @import("app_services.zig");
 const store = @import("meeting_store.zig");
 const voices = @import("voices.zig");
 const wav = @import("wav.zig");
@@ -33,8 +33,7 @@ var family_buf: [128]u8 = undefined;
 var family_len: usize = 0;
 
 pub fn find(id: []const u8) ?sp.Model {
-    for (sp.catalog) |m| if (std.mem.eql(u8, m.id, id)) return m;
-    return null;
+    return @import("model_catalog.zig").lookup(sp.Model, &sp.catalog, id);
 }
 
 fn modelDir(arena: std.mem.Allocator) ![]const u8 {
@@ -47,7 +46,7 @@ pub fn isDownloaded(arena: std.mem.Allocator, id: []const u8) bool {
     const m = find(id) orelse return false;
     const dir = modelDir(arena) catch return false;
     const p = std.fs.path.join(arena, &.{ dir, m.file }) catch return false;
-    const st = std.Io.Dir.cwd().statFile(main.io, p, .{}) catch return false;
+    const st = std.Io.Dir.cwd().statFile(services.io(), p, .{}) catch return false;
     return st.size == m.size;
 }
 
@@ -65,7 +64,7 @@ pub fn ensureModel(arena: std.mem.Allocator, id: []const u8, ctx: anytype, compt
             }
         };
         var status: std.http.Status = .ok;
-        _ = try llm_models.downloadFile(main.io, gpa, arena, dir, m.id, m.file, m.url, m.size, m.sha256, ctx, Report.on, &status);
+        _ = try llm_models.downloadFile(services.io(), gpa, arena, .{ .own = dir, .id = m.id, .name = m.file, .target_url = m.url, .size = m.size, .sha256 = m.sha256, .status_out = &status }, ctx, Report.on);
     }
     return std.fs.path.joinZ(arena, &.{ dir, m.file });
 }
@@ -79,7 +78,7 @@ fn encoderLocked(path: [:0]const u8, id: []const u8) !*sp.Encoder {
         gpa.free(encoder_model);
         encoder_model = &.{};
     }
-    const began = std.Io.Clock.awake.now(main.io);
+    const began = std.Io.Clock.awake.now(services.io());
     const e = sp.Encoder.load(path) catch |err| {
         log.err("speaker model {s}: {s} ({s})", .{ id, @errorName(err), sp.lastLoadError() });
         return err;
@@ -89,7 +88,7 @@ fn encoderLocked(path: [:0]const u8, id: []const u8) !*sp.Encoder {
     const fam = e.family();
     family_len = @min(fam.len, family_buf.len);
     @memcpy(family_buf[0..family_len], fam[0..family_len]);
-    log.info("speaker model {s} loaded in {d} ms ({d}-d, {s})", .{ id, began.durationTo(std.Io.Clock.awake.now(main.io)).toMilliseconds(), e.dim(), fam });
+    log.info("speaker model {s} loaded in {d} ms ({d}-d, {s})", .{ id, began.durationTo(std.Io.Clock.awake.now(services.io())).toMilliseconds(), e.dim(), fam });
     return e;
 }
 
@@ -104,19 +103,27 @@ const max_windows = 12;
 
 const Win = struct { seg: usize, emb: []f32 };
 
+/// A meeting's audio for `findSpeakers`: the 16 kHz WAV, the speaker
+/// model's id and how many people spoke (0 = work it out).
+pub const Recording = struct {
+    path: []const u8,
+    model_id: []const u8,
+    expected: u32 = 0,
+};
+
 /// Label the others' segments by voice: speakers "s1", "s2", … named by
 /// the known voices they match ("Speaker N" otherwise); "me" keeps its id
 /// and gets its voice too. `progress(0..1)`.
 pub fn findSpeakers(
     arena: std.mem.Allocator,
     m: *store.Meeting,
-    audio_path: []const u8,
-    model_id: []const u8,
-    expected: u32,
+    recording: Recording,
     ctx: anytype,
     comptime progress: fn (@TypeOf(ctx), f64) void,
 ) !void {
     if (!available) return error.Unsupported;
+    const audio_path = recording.path;
+    const model_id = recording.model_id;
     const Dl = struct {
         fn report(c: @TypeOf(ctx), p: f64) void {
             progress(c, p * 0.2);
@@ -124,25 +131,51 @@ pub fn findSpeakers(
     };
     const model_path = try ensureModel(arena, model_id, ctx, Dl.report);
 
-    const f = try std.Io.Dir.cwd().openFile(main.io, audio_path, .{});
-    defer f.close(main.io);
-    const info = try wav.info(main.io, f);
+    const f = try std.Io.Dir.cwd().openFile(services.io(), audio_path, .{});
+    defer f.close(services.io());
+    const info = try wav.info(services.io(), f);
     if (info.rate != rate) return error.UnsupportedFormat;
 
     const family = blk: {
-        mutex.lockUncancelable(main.io);
-        defer mutex.unlock(main.io);
+        mutex.lockUncancelable(services.io());
+        defer mutex.unlock(services.io());
         _ = try encoderLocked(model_path, model_id);
         break :blk try arena.dupe(u8, family_buf[0..family_len]);
     };
 
+    const windows = try embedWindows(arena, m.segments, .{
+        .file = f,
+        .info = info,
+        .model_path = model_path,
+        .model_id = model_id,
+    }, ctx, progress);
+    const updated = try identifySpeakers(arena, m, family, windows, recording.expected);
+    progress(ctx, 1);
+    log.info("{d} speakers from {d} windows ({d} known)", .{ updated.clusters, windows.others.len, updated.known });
+}
+
+const AudioWindows = struct {
+    file: std.Io.File,
+    info: wav.Info,
+    model_path: [:0]const u8,
+    model_id: []const u8,
+};
+const EmbeddedWindows = struct { others: []const Win, me: [][]f32 };
+
+fn embedWindows(
+    arena: std.mem.Allocator,
+    segments: []const store.Segment,
+    source: AudioWindows,
+    ctx: anytype,
+    comptime progress: fn (@TypeOf(ctx), f64) void,
+) !EmbeddedWindows {
     // Embed windows of every segment, track by track.
     var wins: std.ArrayList(Win) = .empty;
     var me_wins: std.ArrayList([]f32) = .empty;
-    for (m.segments, 0..) |seg, i| {
+    for (segments, 0..) |seg, i| {
         const is_me = std.mem.eql(u8, seg.speaker, store.me_id);
         if (is_me and me_wins.items.len >= 40) continue;
-        const channel: u16 = if (is_me and info.channels > 1) 1 else 0;
+        const channel: u16 = if (is_me and source.info.channels > 1) 1 else 0;
         const len = seg.end - seg.start;
         if (len < min_s) continue;
         const n_win: usize = if (len <= window_s) 1 else @min(max_windows, @as(usize, @intFromFloat((len - window_s) / step_s)) + 1);
@@ -151,13 +184,13 @@ pub fn findSpeakers(
             const start = seg.start + stride * @as(f64, @floatFromInt(k));
             const dur = @min(window_s, len);
             const from: u64 = @intFromFloat(start * rate);
-            const samples = try wav.readChannel(main.io, gpa, f, info, channel, from, @intFromFloat(dur * rate));
+            const samples = try wav.readChannel(services.io(), gpa, source.file, source.info, .{ .channel = channel, .from = from, .count = @intFromFloat(dur * rate) });
             defer gpa.free(samples);
             if (store.silent(samples)) continue;
             const e = blk: {
-                mutex.lockUncancelable(main.io);
-                defer mutex.unlock(main.io);
-                const enc = try encoderLocked(model_path, model_id);
+                mutex.lockUncancelable(services.io());
+                defer mutex.unlock(services.io());
+                const enc = try encoderLocked(source.model_path, source.model_id);
                 break :blk enc.embed(gpa, samples) catch |err| {
                     log.warn("embedding a window at {d:.1} s: {s}", .{ start, @errorName(err) });
                     continue;
@@ -167,21 +200,28 @@ pub fn findSpeakers(
             const owned = try arena.dupe(f32, e);
             if (is_me) try me_wins.append(arena, owned) else try wins.append(arena, .{ .seg = i, .emb = owned });
         }
-        if (i % 8 == 0) progress(ctx, 0.2 + 0.7 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(m.segments.len)));
+        if (i % 8 == 0) progress(ctx, 0.2 + 0.7 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(segments.len)));
     }
 
-    if (main.environ_map.get("GHOSTPEN_SPEAKERS_DUMP")) |dump| dumpWindows(arena, dump, m.segments, wins.items) catch {};
+    return .{ .others = wins.items, .me = me_wins.items };
+}
+
+const SpeakerCounts = struct { clusters: usize, known: usize };
+
+fn identifySpeakers(arena: std.mem.Allocator, m: *store.Meeting, family: []const u8, windows: EmbeddedWindows, expected: u32) !SpeakerCounts {
+    const wins = windows.others;
+    if (services.context.?.environ_map.*.get("GHOSTPEN_SPEAKERS_DUMP")) |dump| dumpWindows(arena, dump, m.segments, wins) catch {};
     // Cluster the others' windows; a segment takes its windows' majority.
-    const embs = try arena.alloc([]const f32, wins.items.len);
-    for (embs, wins.items) |*e, w| e.* = w.emb;
+    const embs = try arena.alloc([]const f32, wins.len);
+    for (embs, wins) |*e, w| e.* = w.emb;
     const labels = if (embs.len > 0) try sp.cluster(arena, embs, .{ .speakers = expected }) else &[_]u32{};
     var k: usize = 0;
     for (labels) |l| k = @max(k, l + 1);
 
-    const known = (voices.load(main.io, arena, try @import("meetings.zig").voicesPath(arena)) catch voices.File{}).voices;
+    const known = (voices.load(services.io(), arena, try voices.dataPath(arena)) catch voices.File{}).voices;
     var speakers: std.ArrayList(store.Speaker) = .empty;
-    if (me_wins.items.len > 0 or hasSpeaker(m.*, store.me_id)) {
-        const c = try centroid(arena, me_wins.items);
+    if (windows.me.len > 0 or hasSpeaker(m.*, store.me_id)) {
+        const c = try centroid(arena, windows.me);
         const match = if (c.len > 0) voices.bestMatch(known, family, c) else null;
         try speakers.append(arena, .{
             .id = store.me_id,
@@ -190,14 +230,31 @@ pub fn findSpeakers(
             .embedding = c,
         });
     }
+    const ids = try nameClusters(arena, &speakers, known, family, .{ .wins = wins, .labels = labels, .count = k });
+    const segs = try assignSegments(arena, m.segments, wins, labels, ids);
+    try pruneAndNumber(arena, &speakers, segs);
+    // Others with no voice at all (all too short): one plain speaker.
+    if (k == 0 and hasOthers(segs)) try speakers.append(arena, .{ .id = "s1", .name = m.keptName("s1") orelse "Speaker 1" });
+
+    m.segments = segs;
+    m.speakers = speakers.items;
+    m.voiceFamily = family;
+    m.final = try relabel(arena, m.final, segs);
+    return .{ .clusters = k, .known = countKnown(speakers.items) };
+}
+
+const Clusters = struct { wins: []const Win, labels: []const u32, count: usize };
+
+fn nameClusters(arena: std.mem.Allocator, names: *std.ArrayList(store.Speaker), known: []const voices.Voice, family: []const u8, groups: Clusters) ![][]const u8 {
+    const k = groups.count;
     const ids = try arena.alloc([]const u8, k);
     for (0..k) |c_i| {
         var members: std.ArrayList([]f32) = .empty;
-        for (wins.items, labels) |w, l| if (l == c_i) try members.append(arena, w.emb);
+        for (groups.wins, groups.labels) |w, l| if (l == c_i) try members.append(arena, w.emb);
         const c = try centroid(arena, members.items);
         const match = voices.bestMatch(known, family, c);
         ids[c_i] = try std.fmt.allocPrint(arena, "s{d}", .{c_i + 1});
-        try speakers.append(arena, .{
+        try names.append(arena, .{
             .id = ids[c_i],
             .name = if (match) |j| known[j].name else try std.fmt.allocPrint(arena, "Speaker {d}", .{c_i + 1}),
             .voice = if (match) |j| known[j].name else "",
@@ -205,11 +262,16 @@ pub fn findSpeakers(
         });
     }
 
+    return ids;
+}
+
+fn assignSegments(arena: std.mem.Allocator, segments: []const store.Segment, wins: []const Win, labels: []const u32, ids: []const []const u8) ![]store.Segment {
     // Votes per segment.
-    const segs = try arena.dupe(store.Segment, m.segments);
+    const segs = try arena.dupe(store.Segment, segments);
+    const k = ids.len;
     const votes = try arena.alloc(u32, k * segs.len);
     @memset(votes, 0);
-    for (wins.items, labels) |w, l| votes[w.seg * k + l] += 1;
+    for (wins, labels) |w, l| votes[w.seg * k + l] += 1;
     var last: ?usize = null;
     for (segs, 0..) |*s, i| {
         if (std.mem.eql(u8, s.speaker, store.me_id)) continue;
@@ -228,16 +290,7 @@ pub fn findSpeakers(
             s.speaker = "s1";
         }
     }
-    try pruneAndNumber(arena, &speakers, segs);
-    // Others with no voice at all (all too short): one plain speaker.
-    if (k == 0 and hasOthers(segs)) try speakers.append(arena, .{ .id = "s1", .name = m.keptName("s1") orelse "Speaker 1" });
-
-    m.segments = segs;
-    m.speakers = speakers.items;
-    m.voiceFamily = family;
-    m.final = try relabel(arena, m.final, segs);
-    progress(ctx, 1);
-    log.info("{d} speakers from {d} windows ({d} known)", .{ k, wins.items.len, countKnown(speakers.items) });
+    return segs;
 }
 
 /// Speakers who won no line (outvoted inside a segment) go; the others are
@@ -335,7 +388,7 @@ pub fn liveLabel(arena: std.mem.Allocator, tracker: *voices.Tracker, model_id: [
     // A meeting being saved holds the model for its whole recording: the
     // live caption goes out unlabelled rather than waiting (and holding up Stop).
     if (!mutex.tryLock()) return null;
-    defer mutex.unlock(main.io);
+    defer mutex.unlock(services.io());
     const enc = encoderLocked(path, model_id) catch return null;
     const e = enc.embed(gpa, samples) catch return null;
     defer gpa.free(e);
@@ -355,5 +408,5 @@ fn dumpWindows(arena: std.mem.Allocator, path: []const u8, segs: []const store.S
         try out.appendSlice(arena, "}");
     }
     try out.appendSlice(arena, "]");
-    try std.Io.Dir.cwd().writeFile(main.io, .{ .sub_path = path, .data = out.items });
+    try std.Io.Dir.cwd().writeFile(services.io(), .{ .sub_path = path, .data = out.items });
 }

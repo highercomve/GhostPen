@@ -21,6 +21,7 @@ import {
   meetingsOpenFolder,
   meetingsReleaseAudio,
   meetingsReprocess,
+  meetingsStopTranscription,
   meetingsAsk,
   meetingsChatStatus,
   listenVoice,
@@ -1179,6 +1180,8 @@ export default function Meetings() {
                 </div>
               </div>
               <div className="mt-actions" onClick={(e) => e.stopPropagation()}>
+                {(state === "saving" || state === "transcribing") && <button className="mt-btn"
+                  onClick={() => void meetingsStopTranscription(detail.id).catch((err) => setError(String(err)))}>Stop transcription</button>}
                 {!noSpeech && <div className="mt-dropdown">
                   <button className="mt-btn" disabled={!meeting.segments.length} title={meeting.segments.length ? "Copy the summary or the text" : "Nothing to copy yet"} onClick={() => setMenuOpen(menuOpen === "export" ? null : "export")}>
                     Copy ▾

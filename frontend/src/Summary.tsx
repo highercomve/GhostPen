@@ -244,7 +244,7 @@ export default function Summary() {
   // button hides it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") cancelAi().catch(() => {});
+      if (e.key === "Escape") cancelAi("summary").catch(() => {});
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -473,7 +473,7 @@ export default function Summary() {
                 <span className="summary-chars">{state.chars.toLocaleString()} characters read</span>
               ) : null}
             </div>
-            <button className="summary-stop" onClick={() => cancelAi().catch(() => {})}>Stop</button>
+            <button className="summary-stop" onClick={() => cancelAi("summary").catch(() => {})}>Stop</button>
           </div>
         )}
         {reader.showThinking && (

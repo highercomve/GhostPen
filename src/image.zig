@@ -38,9 +38,13 @@ pub fn fitWithin(gpa: std.mem.Allocator, png: []const u8, max: u32) ![]u8 {
 
     var img = try zigimg.Image.fromMemory(gpa, png);
     defer img.deinit(gpa);
+    return encodeWithin(gpa, &img, max);
+}
+
+pub fn encodeWithin(gpa: std.mem.Allocator, img: *zigimg.Image, max: u32) ![]u8 {
     try img.convert(gpa, .rgba32);
 
-    const scale = @as(f64, @floatFromInt(max)) / @as(f64, @floatFromInt(@max(img.width, img.height)));
+    const scale = @as(f64, @floatFromInt(@min(max, @max(img.width, img.height)))) / @as(f64, @floatFromInt(@max(img.width, img.height)));
     const w: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(img.width)) * scale))));
     const h: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(img.height)) * scale))));
 

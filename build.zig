@@ -93,8 +93,11 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/cli.zig"),
             .target = target,
+            .link_libc = true,
             .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
         }),
+        .use_llvm = true,
+        .use_lld = target.result.ofmt != .macho,
     });
     const app = oriel.addApp(b, dep, .{
         .name = "ghostpen",
@@ -168,6 +171,20 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
         .use_lld = target.result.ofmt != .macho,
     });
+    const guard_fixture = b.addExecutable(.{
+        .name = "ghostpen-process-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/process_tree_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .use_llvm = true,
+        .use_lld = target.result.ofmt != .macho,
+    });
+    const guard_fixture_options = b.addOptions();
+    guard_fixture_options.addOptionPath("exe", guard_fixture.getEmittedBin());
+    tests.root_module.addOptions("process_tree_fixture", guard_fixture_options);
     b.step("test", "Run the unit tests").dependOn(&b.addRunArtifact(tests).step);
 }
 

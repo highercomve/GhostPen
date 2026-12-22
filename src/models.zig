@@ -4,6 +4,7 @@
 //! reused), downloaded from Hugging Face on request.
 
 const std = @import("std");
+const runner_process = @import("model_runner_process.zig");
 const oriel = @import("oriel");
 const whisper = oriel.whisper;
 const builtin = @import("builtin");
@@ -56,8 +57,7 @@ pub const catalog = [_]Entry{
 };
 
 pub fn find(id: []const u8) ?Entry {
-    for (catalog) |e| if (std.mem.eql(u8, e.id, id)) return e;
-    return null;
+    return @import("model_catalog.zig").lookup(Entry, &catalog, id);
 }
 
 /// Other apps' model folders (GhostReel's; LM Studio's), searched for `ggml-<id>.bin`
@@ -112,13 +112,9 @@ pub fn isDownloaded(io: std.Io, gpa: std.mem.Allocator, id: []const u8) bool {
 /// Load `id` now (so a session starts without the load delay), starting the
 /// runner if needed.
 pub fn ensure(io: std.Io, gpa: std.mem.Allocator, id: []const u8) !void {
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const p = (try resolve(io, gpa, id)) orelse return error.ModelNotFound;
-    defer gpa.free(p);
-    _ = try request(io, gpa, arena.allocator(), .{ .cmd = "load", .model = p }, &.{});
+    _ = try requestForModel(io, gpa, arena.allocator(), .{ .id = id, .input = .{ .cmd = "load" } });
 }
 
 /// Oriel's voice activity detection model, written once to `<models>/vad`
@@ -146,20 +142,50 @@ fn vadLocked(io: std.Io, gpa: std.mem.Allocator) ?[:0]const u8 {
 
 /// Transcribe mono 16 kHz samples with model `id`. Caller frees the text.
 pub fn transcribe(io: std.Io, gpa: std.mem.Allocator, id: []const u8, samples: []const f32, language: []const u8, translate: bool) ![]u8 {
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    return transcribeUntil(io, gpa, id, samples, .{ .language = language, .translate = translate });
+}
+
+pub const TranscribeOptions = struct {
+    language: []const u8,
+    translate: bool,
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
+pub fn transcribeUntil(io: std.Io, gpa: std.mem.Allocator, id: []const u8, samples: []const f32, options: TranscribeOptions) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const p = (try resolve(io, gpa, id)) orelse return error.ModelNotFound;
-    defer gpa.free(p);
-    const r = try request(io, gpa, arena.allocator(), .{
-        .cmd = "transcribe",
-        .model = p,
-        .language = if (language.len == 0) "auto" else language,
-        .translate = translate,
-        .vad = vadLocked(io, gpa),
-    }, samples);
+    const r = try requestForModel(io, gpa, arena.allocator(), .{
+        .id = id,
+        .input = .{
+            .cmd = "transcribe",
+            .language = if (options.language.len == 0) "auto" else options.language,
+            .translate = options.translate,
+        },
+        .samples = samples,
+        .cancel = options.cancel,
+    });
     return gpa.dupe(u8, r.text);
+}
+
+const ModelRequest = struct {
+    id: []const u8,
+    input: Request,
+    samples: []const f32 = &.{},
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
+fn requestForModel(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, options: ModelRequest) !Reply {
+    try lockForRequest(io, options.cancel);
+    defer mutex.unlock(io);
+    if (options.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    cancel_flag = options.cancel;
+    defer cancel_flag = null;
+    const model_path = (try resolve(io, gpa, options.id)) orelse return error.ModelNotFound;
+    defer gpa.free(model_path);
+    var req = options.input;
+    req.model = model_path;
+    if (std.mem.eql(u8, req.cmd, "transcribe")) req.vad = vadLocked(io, gpa);
+    return request(io, gpa, arena, req, options.samples);
 }
 
 // The whisper wire types live in transcript.zig (shared with the runner, so
@@ -187,9 +213,49 @@ pub const Transcript = struct {
 
 /// Transcribe with segment timestamps (the STT server's verbose_json, srt
 /// and vtt). Same runner and lock as `transcribe`. Results point into `arena`.
-pub fn transcribeSegments(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, id: []const u8, samples: []const f32, language: []const u8, words: bool) !Transcript {
+pub fn transcribeSegments(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, what: SegmentsRequest) !Transcript {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
+    return segmentsLocked(io, gpa, arena, what);
+}
+
+/// `transcribeSegments` (any language, no word times) that can be given
+/// up: when `cancel` turns true while the runner works, the runner is
+/// killed (the next request starts another) and this fails with
+/// `error.Cancelled`, within a fraction of a second instead of when the
+/// audio is done.
+pub fn transcribeSegmentsUntil(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, id: []const u8, samples: []const f32, cancel: *const std.atomic.Value(bool)) !Transcript {
+    return transcribeSegmentsCancellable(io, gpa, arena, .{ .id = id, .samples = samples }, cancel);
+}
+
+pub fn transcribeSegmentsCancellable(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, what: SegmentsRequest, cancel: *const std.atomic.Value(bool)) !Transcript {
+    try lockForRequest(io, cancel);
+    defer mutex.unlock(io);
+    if (cancel.load(.acquire)) return error.Cancelled;
+    cancel_flag = cancel;
+    defer cancel_flag = null;
+    return segmentsLocked(io, gpa, arena, what) catch |err|
+        if (cancel.load(.acquire)) error.Cancelled else err;
+}
+
+fn lockForRequest(io: std.Io, cancel: ?*const std.atomic.Value(bool)) !void {
+    const flag = cancel orelse return mutex.lockUncancelable(io);
+    while (!mutex.tryLock()) {
+        if (flag.load(.acquire)) return error.Cancelled;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
+
+/// What to transcribe: the model's id, 16 kHz mono samples, the language
+/// ("" = detect it) and whether each word gets its own times.
+pub const SegmentsRequest = struct { id: []const u8, samples: []const f32, language: []const u8 = "", words: bool = false };
+
+/// Caller holds `mutex`.
+fn segmentsLocked(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, what: SegmentsRequest) !Transcript {
+    const id = what.id;
+    const samples = what.samples;
+    const language = what.language;
+    const words = what.words;
     const p = (try resolve(io, gpa, id)) orelse return error.ModelNotFound;
     defer gpa.free(p);
     // With VAD, whisper.cpp maps segment times back onto the original audio.
@@ -209,7 +275,7 @@ pub fn transcribeSegments(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.All
 // ---- the runner (whisper_helper.zig) --------------------------------------------------
 
 const Runner = struct {
-    child: std.process.Child,
+    child: @import("process_tree.zig"),
     stdout_buf: []u8,
     reader: std.Io.File.Reader,
     stdin_buf: [64 * 1024]u8 = undefined,
@@ -222,6 +288,13 @@ const Runner = struct {
 
 /// Guarded by `mutex`.
 var runner: ?*Runner = null;
+/// Guarded by `mutex`: the request in flight is given up when this turns
+/// true (`transcribeSegmentsUntil`); null = it runs to its end.
+var runner_stop_mutex: std.Io.Mutex = .init;
+var runner_stop: ?@import("process_tree.zig").Stop = null;
+var cancel_flag: ?*const std.atomic.Value(bool) = null;
+/// How often a waiting request looks at `cancel_flag`.
+const cancel_poll_ms = 100;
 var runner_gpa: std.mem.Allocator = undefined;
 var busy: std.atomic.Value(bool) = .init(false);
 var watchdog: ?std.Thread = null;
@@ -231,9 +304,8 @@ var watchdog: ?std.Thread = null;
 var cpu_only = false;
 
 /// The last lines whisper.cpp wrote to stderr, for the log.
-var tail_mutex: std.Io.Mutex = .init;
-var tail_buf: [2048]u8 = undefined;
-var tail_len: usize = 0;
+const RunnerTail = @import("runner_diagnostics.zig").Tail;
+var stderr_tail: RunnerTail = .{};
 
 const Request = transcript.Request;
 
@@ -293,11 +365,7 @@ fn requestOnce(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, req
     line.id = r.next_id;
     r.next_id += 1;
     line.samples = samples.len;
-    const w = &r.stdin.interface;
-    std.json.Stringify.value(line, .{}, w) catch return lost(io);
-    w.writeByte('\n') catch return lost(io);
-    w.writeAll(std.mem.sliceAsBytes(samples)) catch return lost(io);
-    w.flush() catch return lost(io);
+    sendRequest(io, r, line, samples) catch return lost(io);
 
     // A hung runner must not hold `mutex` forever: the answer has a deadline
     // (loading the model, then the audio on a slow CPU, generously).
@@ -322,6 +390,21 @@ fn requestOnce(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, req
     }
 }
 
+fn sendRequest(io: std.Io, r: *Runner, line: Request, samples: []const f32) !void {
+    var watcher: @import("runner_deadline.zig").Deadline = .{
+        .child = &r.child,
+        .stop_on = cancel_flag,
+        .kill_after_ms = reply_base_ms,
+    };
+    if (cancel_flag != null) watcher.start(io);
+    defer if (cancel_flag != null) watcher.finish();
+    const w = &r.stdin.interface;
+    try std.json.Stringify.value(line, .{}, w);
+    try w.writeByte('\n');
+    try w.writeAll(std.mem.sliceAsBytes(samples));
+    try w.flush();
+}
+
 /// How long a reply may take: a fixed part (the model's load) plus a
 /// multiple of the audio's length (a large model on the CPU is slower than
 /// real time).
@@ -341,54 +424,64 @@ fn readLine(io: std.Io, r: *Runner, timeout_ms: u64) ?[]u8 {
         fn sleep(i: std.Io, ms: u64) void {
             i.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch {};
         }
+        /// Returns once `flag` is true (or the wait is called off).
+        fn cancelled(i: std.Io, flag: *const std.atomic.Value(bool)) void {
+            // Bounded by the select: it calls this off when the line came.
+            while (!flag.load(.acquire)) i.sleep(.fromMilliseconds(cancel_poll_ms), .awake) catch return;
+        }
     };
     if (timeout_ms == 0) {
         log.warn("the whisper runner didn't answer in time", .{});
-        kill(r);
+        r.child.stop();
         return null;
     }
-    const Outcome = union(enum) { line: ?[]u8, timeout: void };
-    var buf: [2]Outcome = undefined;
+    const Outcome = union(enum) { line: ?[]u8, timeout: void, cancelled: void };
+    var buf: [3]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
     // No concurrency here: read without a deadline (as before).
     sel.concurrent(.line, Read.line, .{&r.reader.interface}) catch return Read.line(&r.reader.interface);
     // The read points into the runner: kill it first (the read sees EOF),
     // then wait for the read to end; never return while it may still run.
     sel.concurrent(.timeout, Read.sleep, .{ io, timeout_ms }) catch {
-        kill(r);
+        r.child.stop();
         sel.cancelDiscard();
         return null;
     };
+    // Without concurrency for it, a cancel waits for the answer (as before).
+    if (cancel_flag) |flag| sel.concurrent(.cancelled, Read.cancelled, .{ io, flag }) catch {};
     const first = sel.await() catch {
-        kill(r);
+        r.child.stop();
         sel.cancelDiscard();
         return null;
     };
     switch (first) {
+        .cancelled => {
+            log.info("transcription cancelled: stopping the whisper runner", .{});
+            r.child.stop();
+            sel.cancelDiscard();
+            return null;
+        },
         .line => |l| {
             sel.cancelDiscard();
             return l;
         },
         .timeout => {
             log.warn("the whisper runner didn't answer in {d} s: stopping it", .{timeout_ms / 1000});
-            kill(r);
+            r.child.stop();
             sel.cancelDiscard();
             return null;
         },
     }
 }
 
-/// Kill the runner's process (not reaped: `stop` does that).
-fn kill(r: *Runner) void {
-    if (r.child.id) |id| switch (builtin.os.tag) {
-        .windows => _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1)),
-        else => std.posix.kill(id, std.posix.SIG.KILL) catch |err| log.warn("could not kill the whisper runner: {s}", .{@errorName(err)}),
-    };
-}
-
 /// The runner died or the pipe broke: stop it (the next request starts
 /// another). GpuFailed when a GPU runner died of a GPU allocation.
 fn lost(io: std.Io) error{ TranscribeFailed, GpuFailed } {
+    // Killed for a cancel: not a crash, and nothing to retry on the CPU.
+    if (cancel_flag) |flag| if (flag.load(.acquire)) {
+        stop(io);
+        return error.TranscribeFailed;
+    };
     const on_gpu = if (runner) |r| !r.cpu else false;
     // After stop: it waits for the stderr drain, so the runner's last words are in.
     stop(io);
@@ -399,9 +492,9 @@ fn lost(io: std.Io) error{ TranscribeFailed, GpuFailed } {
 
 /// whisper.cpp/ggml's stderr says a GPU allocation failed (ggml aborts then).
 fn diedOfGpuMemory(io: std.Io) bool {
-    tail_mutex.lockUncancelable(io);
-    defer tail_mutex.unlock(io);
-    const t = tail_buf[0..tail_len];
+    stderr_tail.mutex.lockUncancelable(io);
+    defer stderr_tail.mutex.unlock(io);
+    const t = stderr_tail.buffer[0..stderr_tail.len];
     for ([_][]const u8{ "GGML_ASSERT(buffer)", "out of memory", "cudaMalloc", "CUDA error", "failed to allocate", "ErrorOutOfDeviceMemory" }) |needle| {
         if (std.mem.indexOf(u8, t, needle) != null) return true;
     }
@@ -410,9 +503,9 @@ fn diedOfGpuMemory(io: std.Io) bool {
 
 /// The last line whisper.cpp wrote to stderr, copied into `buf`.
 fn lastError(io: std.Io, buf: []u8) []const u8 {
-    tail_mutex.lockUncancelable(io);
-    defer tail_mutex.unlock(io);
-    const t = std.mem.trim(u8, tail_buf[0..tail_len], " \t\r\n");
+    stderr_tail.mutex.lockUncancelable(io);
+    defer stderr_tail.mutex.unlock(io);
+    const t = std.mem.trim(u8, stderr_tail.buffer[0..stderr_tail.len], " \t\r\n");
     const last = if (std.mem.lastIndexOfScalar(u8, t, '\n')) |i| t[i + 1 ..] else t;
     const n = @min(last.len, buf.len);
     @memcpy(buf[0..n], last[0..n]);
@@ -426,27 +519,13 @@ fn ensureRunner(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator) !*
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ exe, "--whisper-helper" });
     if (cpu_only) try argv.append(arena, "--cpu");
-    var child = std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .create_no_window = true,
-    }) catch |err| {
+    var child = runner_process.spawn(io, argv.items) catch |err| {
         log.warn("could not start the whisper runner: {s}", .{@errorName(err)});
         return error.NoRunner;
     };
-    const r = gpa.create(Runner) catch {
-        child.kill(io);
-        return error.OutOfMemory;
-    };
-    // A reply is one line: the segments of up to three hours of speech
-    // (`whisper_helper.max_samples`) fit; pages are only touched as used.
-    const buf = gpa.alloc(u8, 8 * 1024 * 1024) catch {
-        gpa.destroy(r);
-        child.kill(io);
-        return error.OutOfMemory;
-    };
+    const storage = try runner_process.allocate(Runner, io, gpa, &child, 8 * 1024 * 1024);
+    const r = storage.runner;
+    const buf = storage.buffer;
     r.* = .{
         .child = child,
         .stdout_buf = buf,
@@ -455,16 +534,17 @@ fn ensureRunner(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator) !*
         .cpu = cpu_only,
         .last_used = .now(io, .awake),
     };
-    r.reader = r.child.stdout.?.readerStreaming(io, r.stdout_buf);
-    r.stdin = r.child.stdin.?.writerStreaming(io, &r.stdin_buf);
+    r.reader = r.child.child.stdout.?.readerStreaming(io, r.stdout_buf);
+    r.stdin = r.child.child.stdin.?.writerStreaming(io, &r.stdin_buf);
     runner_gpa = gpa;
     {
-        tail_mutex.lockUncancelable(io);
-        defer tail_mutex.unlock(io);
-        tail_len = 0;
+        stderr_tail.clear(io);
     }
     runner = r;
-    r.stderr_thread = std.Thread.spawn(.{}, drainStderr, .{ io, r.child.stderr.? }) catch {
+    runner_stop_mutex.lockUncancelable(io);
+    runner_stop = r.child.stop_handle;
+    runner_stop_mutex.unlock(io);
+    r.stderr_thread = std.Thread.spawn(.{}, RunnerTail.drain, .{ &stderr_tail, io, r.child.child.stderr.?, &logRunnerStderr }) catch {
         // Nothing would drain stderr: the runner could block on it.
         stop(io);
         return error.NoRunner;
@@ -492,7 +572,12 @@ fn ensureRunner(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator) !*
 
 /// Stop the whisper runner now (frees its memory; the next request starts it again).
 pub fn unload(io: std.Io) void {
-    mutex.lockUncancelable(io);
+    while (!mutex.tryLock()) {
+        runner_stop_mutex.lockUncancelable(io);
+        if (runner_stop) |handle| handle.stop();
+        runner_stop_mutex.unlock(io);
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
+    }
     defer mutex.unlock(io);
     stop(io);
 }
@@ -501,40 +586,21 @@ pub fn unload(io: std.Io) void {
 fn stop(io: std.Io) void {
     const r = runner orelse return;
     runner = null;
+    runner_stop_mutex.lockUncancelable(io);
+    runner_stop = null;
+    runner_stop_mutex.unlock(io);
     // Kill, let the stderr drain see EOF and end, then reap (which closes the
     // pipes): never close a pipe another thread still reads.
-    kill(r);
+    r.child.stop();
     if (r.stderr_thread) |t| t.join();
-    r.child.kill(io);
+    r.child.deinit(io);
     runner_gpa.free(r.stdout_buf);
     runner_gpa.destroy(r);
     log.info("whisper runner stopped", .{});
 }
 
-fn drainStderr(io: std.Io, file: std.Io.File) void {
-    var buf: [4096]u8 = undefined;
-    var reader = file.readerStreaming(io, &buf);
-    while (true) {
-        const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                reader.interface.toss(reader.interface.buffered().len);
-                continue;
-            },
-            else => return,
-        } orelse return;
-        log.debug("whisper runner: {s}", .{line});
-        tail_mutex.lockUncancelable(io);
-        defer tail_mutex.unlock(io);
-        const keep = @min(line.len + 1, tail_buf.len);
-        if (tail_len + keep > tail_buf.len) {
-            const drop = tail_len + keep - tail_buf.len;
-            std.mem.copyForwards(u8, tail_buf[0 .. tail_len - drop], tail_buf[drop..tail_len]);
-            tail_len -= drop;
-        }
-        @memcpy(tail_buf[tail_len..][0 .. keep - 1], line[line.len - (keep - 1) ..]);
-        tail_buf[tail_len + keep - 1] = '\n';
-        tail_len += keep;
-    }
+fn logRunnerStderr(line: []const u8) void {
+    log.debug("whisper runner: {s}", .{line});
 }
 
 /// Stop the runner after `idle_minutes` without a request.
@@ -630,15 +696,21 @@ pub const downloadErrorMessage = llm_models.downloadErrorMessage;
 /// Download catalog model `id` into our folder: resumable, checked against
 /// its SHA-256, one download at a time (shared with the built-in models,
 /// whose Pause also stops this one). `on_progress(ctx, p)` as it goes.
+pub const Download = struct {
+    id: []const u8,
+    status_out: *std.http.Status,
+};
+
 pub fn download(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    id: []const u8,
+    download_args: Download,
     ctx: anytype,
     comptime on_progress: fn (@TypeOf(ctx), Progress) void,
-    status_out: *std.http.Status,
 ) !void {
+    const id = download_args.id;
+    const status_out = download_args.status_out;
     const e = find(id) orelse return error.UnknownModel;
     if (try resolve(io, gpa, id)) |p| {
         gpa.free(p); // already here (ours or another app's)
@@ -647,7 +719,7 @@ pub fn download(
     const own = try dir(arena);
     const name = try std.fmt.allocPrint(arena, "ggml-{s}.bin", .{e.id});
     const url = try std.fmt.allocPrint(arena, "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{s}", .{name});
-    _ = try llm_models.downloadFile(io, gpa, arena, own, e.id, name, url, e.size, e.sha256, ctx, on_progress, status_out);
+    _ = try llm_models.downloadFile(io, gpa, arena, .{ .own = own, .id = e.id, .name = name, .target_url = url, .size = e.size, .sha256 = e.sha256, .status_out = status_out }, ctx, on_progress);
     log.info("downloaded whisper model {s}", .{id});
 }
 
@@ -790,4 +862,49 @@ test "whisper catalog" {
         try std.testing.expect(validId(e.id));
         try std.testing.expect(e.size > 50 * 1024 * 1024);
     }
+}
+
+test "a cancel gives up the transcription in flight: the runner is killed within seconds" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A runner that says it is ready and never answers (the request stays
+    // in its pipe): a transcription that would run for minutes.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runner",
+        .data = "#!/bin/sh\necho '{\"ready\":true}'\nexec sleep 60\n",
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const saved_exe = helper_exe;
+    helper_exe = try tmp.dir.realPathFileAlloc(io, "runner", arena);
+    defer helper_exe = saved_exe;
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Later = struct {
+        fn press(i: std.Io, flag: *std.atomic.Value(bool)) void {
+            i.sleep(.fromMilliseconds(300), .awake) catch {};
+            flag.store(true, .release);
+        }
+    };
+    const presser = try std.Thread.spawn(.{}, Later.press, .{ io, &cancel });
+    defer presser.join();
+
+    const samples = [_]f32{0} ** 1600;
+    const began = std.Io.Clock.awake.now(io);
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    cancel_flag = &cancel;
+    defer cancel_flag = null;
+    // The runner's buffers outlive this test's allocator checks.
+    const result = request(io, std.heap.smp_allocator, arena, .{ .cmd = "transcribe", .model = "none" }, &samples);
+    const took_ms = began.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expectError(error.TranscribeFailed, result);
+    try std.testing.expect(cancel.load(.acquire));
+    // The target is about 5 s; the poll makes it a fraction of one.
+    try std.testing.expect(took_ms < 5000);
+    try std.testing.expect(runner == null);
 }

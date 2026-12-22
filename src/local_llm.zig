@@ -13,98 +13,23 @@
 //! runner as soon as it answers.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const runner_process = @import("model_runner_process.zig");
+const process_deadline = @import("runner_deadline.zig");
+const types = @import("local_llm_types.zig");
+const Deadline = process_deadline.Deadline;
+const diagnostics = @import("runner_diagnostics.zig");
 const metrics = @import("metrics.zig");
 const ai_stream = @import("ai_stream.zig");
 const chat_format = @import("chat_format.zig");
 
 const log = std.log.scoped(.local_llm);
 
-pub const Config = struct {
-    /// The executable to run in helper mode (`--llm-helper`).
-    exe: []const u8,
-    /// The model file (.gguf).
-    model: []const u8,
-    /// Its vision projector (mmproj .gguf): images in `Chat.image`.
-    mmproj: ?[]const u8 = null,
-    /// A small embedding model (.gguf) for `embed`.
-    embed_model: ?[]const u8 = null,
-    ctx: u32 = 8192,
-    /// The shortest context the runner may start with. It shortens `ctx`
-    /// (down to 32k) when that lets the whole model fit on the GPU — every
-    /// token of a split model runs at the CPU's speed — unless a request
-    /// needs more: one that asks for a context, or a prompt that didn't fit
-    /// the shortened one (`chatImpl` restarts the runner then).
-    min_ctx: u32 = 0,
-    gpu: bool = true,
-    /// MoE models: the percentage of blocks whose expert weights stay in
-    /// system RAM (100 = every expert; 0 = all on the GPU).
-    moe_pct: u8 = 0,
-    /// KV cache precision: f16, q8_0 or q4_0.
-    kv_type: []const u8 = "q8_0",
-    /// auto, on or off.
-    flash_attn: []const u8 = "auto",
-    idle_minutes: u32 = 10,
-};
-
-pub const Chat = struct {
-    system: []const u8,
-    user: []const u8,
-    temperature: f64 = 0.2,
-    /// The sampler past the temperature, for a `request` (the model
-    /// service's agents); the defaults are llama.cpp's.
-    sampling: Sampling = .{},
-    think: bool = false,
-    max_tokens: u32 = 2048,
-    /// An image (PNG/JPEG bytes) before the text; needs `Config.mmproj`.
-    image: ?[]const u8 = null,
-    /// A JSON Schema the answer must match ("" = free text).
-    schema: []const u8 = "",
-    /// An OpenAI chat request (JSON) the model's own chat template renders,
-    /// in place of `system` and `user`: the messages with their tool calls
-    /// and results, the tools, response_format (the model service's agents).
-    /// The answer is parsed back into content, reasoning and tool calls
-    /// (`Result.message`).
-    request: []const u8 = "",
-    /// Keep the runner this long after the answer (0: stop it now); null:
-    /// `Config.idle_minutes`.
-    keep_alive_ms: ?u64 = null,
-    /// The context this request needs, when more than `Config.ctx`: the
-    /// runner restarts with it (and keeps it until it stops).
-    ctx: ?u32 = null,
-    observer: ?@import("ai_observer.zig").Observer = null,
-};
-
-/// llama.cpp's sampler steps (oriel's `ChatTemplates.Options`): nucleus
-/// (top_p 1: off), the likeliest top_k tokens (0: all), min_p (0: off), and
-/// penalties on tokens already generated (presence and frequency 0, repeat
-/// 1: off).
-pub const Sampling = struct {
-    top_p: f32 = 0.95,
-    top_k: i32 = 40,
-    min_p: f32 = 0.05,
-    presence_penalty: f32 = 0,
-    frequency_penalty: f32 = 0,
-    repeat_penalty: f32 = 1,
-};
-
-pub const Result = struct {
-    text: []const u8,
-    truncated: bool,
-    cancelled: bool,
-    /// The runner's report: tokens and wall-clock ms of the prompt and the
-    /// generation (src/metrics.zig keeps the totals; the model service's
-    /// `/metrics` serves them).
-    prompt_tokens: u64 = 0,
-    gen_tokens: u64 = 0,
-    prompt_ms: u64 = 0,
-    gen_ms: u64 = 0,
-    /// `Chat.request`'s answer as an OpenAI message (JSON):
-    /// {"role","content","reasoning_content","tool_calls":[{"name","arguments"}]}.
-    message: ?[]const u8 = null,
-};
-
-pub const Error = error{ LocalFailed, OutOfMemory };
+pub const Config = types.Config;
+pub const Chat = types.Chat;
+pub const Cancellation = types.Cancellation;
+pub const Sampling = types.Sampling;
+pub const Result = types.Result;
+pub const Error = types.Error;
 
 /// The model load may read gigabytes from a cold disk.
 const load_timeout_ms = 10 * 60 * 1000;
@@ -136,7 +61,7 @@ test selectionTooLong {
 const max_image_line_bytes = 30 * 1024 * 1024;
 
 const Runner = struct {
-    child: std.process.Child,
+    child: @import("process_tree.zig"),
     /// What it was started with (compared to decide on a restart).
     key: []u8,
     stdout_buf: []u8,
@@ -187,12 +112,13 @@ const Slot = struct {
     /// Serializes writes to the runner's stdin (a cancel can come from another thread).
     stdin_mutex: std.Io.Mutex = .init,
     stdin_writer: ?*std.Io.File.Writer = null,
+    active_cancellation: ?Cancellation = null,
+    stop_mutex: std.Io.Mutex = .init,
+    stop_handle: ?@import("process_tree.zig").Stop = null,
     busy: std.atomic.Value(bool) = .init(false),
     is_loaded: std.atomic.Value(bool) = .init(false),
     /// The last lines llama.cpp wrote to stderr, for error messages.
-    tail_mutex: std.Io.Mutex = .init,
-    tail_buf: [2048]u8 = undefined,
-    tail_len: usize = 0,
+    stderr_tail: diagnostics.Tail = .{},
 };
 
 var chat_slot: Slot = .{ .name = "built-in model" };
@@ -229,17 +155,21 @@ fn keyOf(arena: std.mem.Allocator, cfg: Config) ![]u8 {
 }
 
 /// Run one chat request; `on_chunk(ctx, delta)` for each piece of visible text.
+pub const ChatInput = struct {
+    cfg: Config,
+    req: Chat,
+    diag: *[]const u8,
+};
+
 pub fn chat(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    cfg: Config,
-    req: Chat,
+    input: ChatInput,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), []const u8) void,
-    diag: *[]const u8,
 ) Error!Result {
-    return chatImpl(false, io, gpa, arena, cfg, req, ctx, on_chunk, diag);
+    return chatImpl(false, .{ .io = io, .gpa = gpa, .arena = arena }, input, ctx, on_chunk);
 }
 
 /// Unfiltered helper output with producer-declared initial channel. The same
@@ -248,57 +178,130 @@ pub fn chatChannels(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    cfg: Config,
-    req: Chat,
+    input: ChatInput,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), ai_stream.Delta) void,
-    diag: *[]const u8,
 ) Error!Result {
-    return chatImpl(true, io, gpa, arena, cfg, req, ctx, on_chunk, diag);
+    return chatImpl(true, .{ .io = io, .gpa = gpa, .arena = arena }, input, ctx, on_chunk);
 }
 
 fn chatImpl(
     comptime channels: bool,
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    cfg: Config,
-    req: Chat,
+    resources: Resources,
+    input: ChatInput,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void,
-    diag: *[]const u8,
 ) Error!Result {
+    const io = resources.io;
+    const gpa = resources.gpa;
+    const arena = resources.arena;
+    const cfg = input.cfg;
+    const req = input.req;
+    const diag = input.diag;
     var retry_full = false;
-    return chatOnce(channels, io, gpa, arena, cfg, req, ctx, on_chunk, diag, false, &retry_full) catch |err| {
+    return chatOnce(channels, .{ .io = io, .gpa = gpa, .arena = arena }, .{ .cfg = cfg, .req = req, .diag = diag }, ctx, on_chunk, .{ .full_ctx = false, .retry_full = &retry_full }) catch |err| {
         if (!retry_full) return err;
         log.info("the prompt needs more than the shortened context: restarting the built-in model with all of it", .{});
-        return chatOnce(channels, io, gpa, arena, cfg, req, ctx, on_chunk, diag, true, &retry_full);
+        return chatOnce(channels, .{ .io = io, .gpa = gpa, .arena = arena }, .{ .cfg = cfg, .req = req, .diag = diag }, ctx, on_chunk, .{ .full_ctx = true, .retry_full = &retry_full });
     };
 }
 
 /// One try of `chatImpl`; `full_ctx`: the runner gets the whole context
 /// even if the model then doesn't fit the GPU. Sets `retry_full` when the
 /// prompt didn't fit a context the runner shortened (nothing was answered).
-fn chatOnce(
-    comptime channels: bool,
+const ChatRetry = struct {
+    full_ctx: bool,
+    retry_full: *bool,
+};
+
+pub const Resources = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    cfg: Config,
-    req: Chat,
+};
+
+fn chatOnce(
+    comptime channels: bool,
+    resources: Resources,
+    input: ChatInput,
     ctx: anytype,
     comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void,
-    diag: *[]const u8,
-    full_ctx: bool,
-    retry_full: *bool,
+    retry: ChatRetry,
 ) Error!Result {
+    const io = resources.io;
+    const gpa = resources.gpa;
+    const arena = resources.arena;
+    const cfg = input.cfg;
+    const req = input.req;
+    const diag = input.diag;
+    const full_ctx = retry.full_ctx;
+    const retry_full = retry.retry_full;
     const s = &chat_slot;
     if (req.observer) |o| o.emit(.{ .stage = .waiting });
-    s.mutex.lockUncancelable(io);
+    lockChat(io, s, req.cancellation) catch {
+        diag.* = "Cancelled.";
+        return error.LocalFailed;
+    };
     defer s.mutex.unlock(io);
     s.busy.store(true, .release);
     defer s.busy.store(false, .release);
 
+    if (req.cancellation) |ticket| if (ticket.cancelled()) {
+        diag.* = "Cancelled.";
+        return error.LocalFailed;
+    };
+    try validateChat(cfg, req, diag);
+    const ready = try prepareChat(.{ .io = io, .gpa = gpa, .arena = arena, .cfg = cfg, .req = req, .diag = diag }, full_ctx);
+    const r = ready.runner;
+    const id = r.next_id;
+    r.next_id += 1;
+    const line_out = try chatLine(arena, id, req, channels, diag);
+    defer if (req.cancellation != null) {
+        s.stdin_mutex.lockUncancelable(io);
+        s.active_cancellation = null;
+        s.stdin_mutex.unlock(io);
+    };
+    writeLine(io, s, r, line_out, req.cancellation) catch |err| {
+        if (err == error.RequestCancelled) {
+            diag.* = "Cancelled.";
+            return error.LocalFailed;
+        }
+        metrics.requestFailed(io);
+        return lost(io, s, arena, diag);
+    };
+
+    // Too slow: ask it to stop, then kill it.
+    var deadline: Deadline = .{ .child = &r.child, .cancellation = .{ .after_ms = generate_timeout_ms, .callback = &cancel }, .kill_after_ms = generate_timeout_ms + 30_000 };
+    deadline.start(io);
+    defer deadline.finish();
+
+    var response: ChatResponse = .{
+        .io = io,
+        .arena = arena,
+        .r = r,
+        .s = s,
+        .diag = diag,
+        .observed = ready.observed,
+        .observer = req.observer,
+        .keep_alive_ms = req.keep_alive_ms,
+        .deadline = &deadline,
+        .normalized = ai_stream.Stream.init(arena, null),
+        .template_request = req.request.len > 0,
+        .full_ctx = full_ctx,
+        .retry_full = retry_full,
+    };
+    return response.read(id, channels, ctx, on_chunk);
+}
+
+fn lockChat(io: std.Io, slot: *Slot, cancellation: ?Cancellation) !void {
+    const ticket = cancellation orelse return slot.mutex.lock(io);
+    while (!slot.mutex.tryLock()) {
+        if (ticket.cancelled()) return error.RequestCancelled;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
+
+fn validateChat(cfg: Config, req: Chat, diag: *[]const u8) Error!void {
     // Before loading anything (escaping only makes the line longer). An
     // agent's whole conversation (`request`) can be far longer than a
     // selection: the context is its limit.
@@ -318,7 +321,25 @@ fn chatOnce(
         diag.* = "This built-in model can't read images: download its image projector in Settings → Built-in models, or pick a model that has one.";
         return error.LocalFailed;
     }
-    var ccfg = chatConfig(cfg);
+}
+
+const ChatSetup = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    cfg: Config,
+    req: Chat,
+    diag: *[]const u8,
+};
+
+const ReadyChat = struct { runner: *Runner, observed: @import("ai_observer.zig").Stats };
+
+fn prepareChat(setup: ChatSetup, full_ctx: bool) Error!ReadyChat {
+    const io = setup.io;
+    const arena = setup.arena;
+    const req = setup.req;
+    const s = &chat_slot;
+    var ccfg = chatConfig(setup.cfg);
     if (req.ctx) |n| {
         ccfg.ctx = @max(ccfg.ctx, n);
         ccfg.min_ctx = n;
@@ -327,8 +348,8 @@ fn chatOnce(
     const reused = if (s.runner) |r| std.mem.eql(u8, r.key, try keyOf(arena, ccfg)) and serves(r, ccfg) else false;
     if (!reused) if (req.observer) |o| o.emit(.{ .stage = .loading_model, .stats = .{ .model = std.fs.path.basename(ccfg.model) } });
     const load_began = std.Io.Clock.awake.now(io);
-    const r = try ensure(io, s, gpa, arena, ccfg, diag);
-    var observed: @import("ai_observer.zig").Stats = .{
+    const r = try ensure(io, s, setup.gpa, arena, ccfg, setup.diag);
+    const observed: @import("ai_observer.zig").Stats = .{
         .model = std.fs.path.basename(ccfg.model),
         .backend = r.gpu,
         .contextTokens = r.ctx,
@@ -336,8 +357,10 @@ fn chatOnce(
     };
     if (req.observer) |o| o.emit(.{ .stage = .prefilling, .stats = observed });
     metrics.requestStarted(io, std.fs.path.basename(ccfg.model), r.gpu, r.ctx);
-    const id = r.next_id;
-    r.next_id += 1;
+    return .{ .runner = r, .observed = observed };
+}
+
+fn chatLine(arena: std.mem.Allocator, id: u64, req: Chat, channels: bool, diag: *[]const u8) Error![]u8 {
     const image_b64: []const u8 = if (req.image) |img| blk: {
         const enc = std.base64.standard.Encoder;
         const out = try arena.alloc(u8, enc.calcSize(img.len));
@@ -365,197 +388,259 @@ fn chatOnce(
         diag.* = "The text is too long for the built-in model (about 200 KB at most): select less.";
         return error.LocalFailed;
     }
-    {
-        s.stdin_mutex.lockUncancelable(io);
-        defer s.stdin_mutex.unlock(io);
-        const w = &r.stdin.interface;
-        w.writeAll(line_out) catch {
-            metrics.requestFailed(io);
-            return lost(io, s, arena, diag);
-        };
-        w.writeByte('\n') catch {
-            metrics.requestFailed(io);
-            return lost(io, s, arena, diag);
-        };
-        w.flush() catch {
-            metrics.requestFailed(io);
-            return lost(io, s, arena, diag);
-        };
-    }
-
-    // Too slow: ask it to stop, then kill it.
-    var deadline: Deadline = .{ .child = &r.child, .cancel_after_ms = generate_timeout_ms, .kill_after_ms = generate_timeout_ms + 30_000 };
-    deadline.start(io);
-    defer deadline.finish();
-
-    var text: std.ArrayList(u8) = .empty;
-    var normalized = ai_stream.Stream.init(arena, null);
-    var have_channel = false;
-    const Line = struct {
-        id: u64 = 0,
-        delta: ?[]const u8 = null,
-        format: ?chat_format.Format = null,
-        initial_thinking: bool = false,
-        done: bool = false,
-        @"error": ?[]const u8 = null,
-        truncated: bool = false,
-        cancelled: bool = false,
-        prompt_tokens: u64 = 0,
-        gen_tokens: u64 = 0,
-        prompt_ms: u64 = 0,
-        gen_ms: u64 = 0,
-        cached_tokens: u64 = 0,
-        processed_tokens: ?u64 = null,
-        stage: ?[]const u8 = null,
-        // A `request`'s answer: what each token added, then the message.
-        reasoning: ?[]const u8 = null,
-        content: ?[]const u8 = null,
-        message: ?[]const u8 = null,
-    };
-    while (true) {
-        const line = (r.reader.interface.takeDelimiter('\n') catch null) orelse {
-            deadline.finish();
-            metrics.requestFailed(io);
-            if (deadline.timed_out.load(.acquire)) {
-                stop(io, s);
-                diag.* = "The built-in model took too long and was stopped.";
-                return error.LocalFailed;
-            }
-            return lost(io, s, arena, diag);
-        };
-        const msg = std.json.parseFromSliceLeaky(Line, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
-        // Id 0: an error about a request it couldn't read (only one runs at a time).
-        if (msg.id != id and !(msg.id == 0 and msg.@"error" != null)) continue;
-        if (msg.@"error") |e| {
-            diag.* = try arena.dupe(u8, e);
-            r.last_used = .now(io, .awake);
-            // The runner shortened its context to fit the GPU, and this
-            // prompt needs more: once more with the whole context.
-            if (!full_ctx and r.ctx < r.requested_ctx and std.mem.startsWith(u8, e, too_long_for_context)) {
-                retry_full.* = true;
-                return error.LocalFailed;
-            }
-            metrics.requestFailed(io);
-            return error.LocalFailed;
-        }
-        if (channels) if (msg.format) |format| {
-            const rfmt = chat_format.reasoning(format);
-            if (have_channel or (msg.initial_thinking and rfmt == null)) {
-                stop(io, s);
-                diag.* = "Invalid model channel metadata.";
-                return error.LocalFailed;
-            }
-            normalized = ai_stream.Stream.init(arena, if (msg.initial_thinking) rfmt else null);
-            have_channel = true;
-            continue;
-        };
-        if (msg.reasoning != null or msg.content != null) {
-            // Already split by the model's template: no channels to find.
-            if (msg.reasoning) |t| if (channels) on_chunk(ctx, .{ .channel = .thinking, .text = t });
-            if (msg.content) |t| {
-                try text.appendSlice(arena, t);
-                on_chunk(ctx, if (channels) .{ .channel = .answer, .text = t } else t);
-            }
-            if (!msg.done) continue;
-        }
-        if (!msg.done and msg.delta == null) {
-            // The runner's progress line (the prompt's size, then the speed
-            // while generating): only the in-flight stats change.
-            metrics.requestProgress(io, .{
-                .prompt_tokens = msg.prompt_tokens,
-                .prompt_ms = msg.prompt_ms,
-                .gen_tokens = msg.gen_tokens,
-                .gen_ms = msg.gen_ms,
-            });
-            observed.promptTokens = msg.prompt_tokens;
-            observed.cachedTokens = msg.cached_tokens;
-            observed.evaluatedTokens = (msg.processed_tokens orelse msg.prompt_tokens) -| msg.cached_tokens;
-            observed.prefillMs = msg.prompt_ms;
-            observed.generatedTokens = msg.gen_tokens;
-            observed.generationMs = msg.gen_ms;
-            const prefilling = if (msg.stage) |stage| std.mem.eql(u8, stage, "prefilling") else false;
-            if (req.observer) |o| o.emit(.{ .stage = if (prefilling) .prefilling else .generating, .stats = observed, .prefilledTokens = msg.processed_tokens });
-            continue;
-        }
-        if (msg.delta) |d| {
-            if (channels) {
-                if (!have_channel) {
-                    stop(io, s);
-                    diag.* = "The model runner did not declare its output channel.";
-                    return error.LocalFailed;
-                }
-                normalized.feed(d, ctx, on_chunk) catch |err| {
-                    stop(io, s);
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    diag.* = ai_stream.limit_message;
-                    return error.LocalFailed;
-                };
-            } else {
-                try text.appendSlice(arena, d);
-                on_chunk(ctx, d);
-            }
-        }
-        if (msg.done) {
-            observed.promptTokens = msg.prompt_tokens;
-            observed.cachedTokens = msg.cached_tokens;
-            observed.evaluatedTokens = msg.prompt_tokens -| msg.cached_tokens;
-            observed.prefillMs = msg.prompt_ms;
-            observed.generatedTokens = msg.gen_tokens;
-            observed.generationMs = msg.gen_ms;
-            observed.requests = 1;
-            if (req.observer) |o| o.emit(.{ .stage = .complete, .stats = observed, .prefilledTokens = msg.prompt_tokens });
-            if (channels) (if (msg.cancelled or msg.truncated) normalized.cancel(ctx, on_chunk) else normalized.finish(ctx, on_chunk)) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                diag.* = ai_stream.limit_message;
-                return error.LocalFailed;
-            };
-            r.last_used = .now(io, .awake);
-            // The generation speed, for the log: what to blame when a big
-            // model crawls (GPU layers, expert offload, context size).
-            if (msg.gen_ms >= 100 and msg.gen_tokens > 0) {
-                log.info("built-in model: {d} tokens in {d} ms ({d:.1} tok/s); prompt {d} tokens in {d} ms", .{
-                    msg.gen_tokens, msg.gen_ms, @as(f64, @floatFromInt(msg.gen_tokens)) * 1000.0 / @as(f64, @floatFromInt(msg.gen_ms)), msg.prompt_tokens, msg.prompt_ms,
-                });
-            }
-            metrics.requestDone(io, std.Io.Clock.real.now(io).toSeconds(), .{
-                .prompt_tokens = msg.prompt_tokens,
-                .gen_tokens = msg.gen_tokens,
-                .prompt_ms = msg.prompt_ms,
-                .gen_ms = msg.gen_ms,
-            });
-            if (msg.cancelled and deadline.timed_out.load(.acquire)) {
-                diag.* = "The built-in model took too long (over 15 minutes) and was stopped.";
-                return error.LocalFailed;
-            }
-            deadline.finish(); // before a keep_alive of 0 kills the runner
-            keepAlive(io, s, r, req.keep_alive_ms);
-            return .{
-                .text = if (channels and req.request.len == 0) normalized.answer.items else text.items,
-                .truncated = msg.truncated,
-                .cancelled = msg.cancelled,
-                .prompt_tokens = msg.prompt_tokens,
-                .gen_tokens = msg.gen_tokens,
-                .prompt_ms = msg.prompt_ms,
-                .gen_ms = msg.gen_ms,
-                .message = msg.message,
-            };
-        }
-    }
+    return line_out;
 }
 
+fn writeLine(io: std.Io, s: *Slot, r: *Runner, line_out: []const u8, cancellation: ?Cancellation) !void {
+    s.stdin_mutex.lockUncancelable(io);
+    defer s.stdin_mutex.unlock(io);
+    if (cancellation) |ticket| if (ticket.cancelled()) return error.RequestCancelled;
+    s.active_cancellation = cancellation;
+
+    const w = &r.stdin.interface;
+    try w.writeAll(line_out);
+    try w.writeByte('\n');
+    try w.flush();
+}
+
+const ChatLine = struct {
+    id: u64 = 0,
+    delta: ?[]const u8 = null,
+    format: ?chat_format.Format = null,
+    initial_thinking: bool = false,
+    done: bool = false,
+    @"error": ?[]const u8 = null,
+    truncated: bool = false,
+    cancelled: bool = false,
+    prompt_tokens: u64 = 0,
+    gen_tokens: u64 = 0,
+    prompt_ms: u64 = 0,
+    gen_ms: u64 = 0,
+    cached_tokens: u64 = 0,
+    processed_tokens: ?u64 = null,
+    stage: ?[]const u8 = null,
+    // A `request`'s answer: what each token added, then the message.
+    reasoning: ?[]const u8 = null,
+    content: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+const ChatResponse = struct {
+    const Self = @This();
+    io: std.Io,
+    arena: std.mem.Allocator,
+    s: *Slot,
+    r: *Runner,
+    diag: *[]const u8,
+    observed: @import("ai_observer.zig").Stats,
+    observer: @FieldType(Chat, "observer"),
+    keep_alive_ms: @FieldType(Chat, "keep_alive_ms"),
+    template_request: bool,
+    full_ctx: bool,
+    retry_full: *bool,
+    deadline: *Deadline,
+    text: std.ArrayList(u8) = .empty,
+    normalized: ai_stream.Stream,
+    have_channel: bool = false,
+
+    fn read(self: *Self, id: u64, comptime channels: bool, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void) Error!Result {
+        while (true) {
+            const line = (self.r.reader.interface.takeDelimiter('\n') catch null) orelse {
+                self.deadline.finish();
+                metrics.requestFailed(self.io);
+                if (self.deadline.timed_out.load(.acquire)) {
+                    stop(self.io, self.s);
+                    self.diag.* = "The built-in model took too long and was stopped.";
+                    return error.LocalFailed;
+                }
+                return lost(self.io, self.s, self.arena, self.diag);
+            };
+            const msg = std.json.parseFromSliceLeaky(ChatLine, self.arena, line, .{ .ignore_unknown_fields = true }) catch continue;
+            // Id 0: an error about a request it couldn't read (only one runs at a time).
+            if (msg.id != id and !(msg.id == 0 and msg.@"error" != null)) continue;
+            if (msg.@"error") |e| return self.reportError(e);
+            if (channels) if (msg.format) |format| {
+                try self.setFormat(format, msg.initial_thinking);
+                continue;
+            };
+            if (msg.reasoning != null or msg.content != null) {
+                try self.appendTemplateDelta(msg, channels, ctx, on_chunk);
+                if (!msg.done) continue;
+            }
+            if (!msg.done and msg.delta == null) {
+                self.reportProgress(msg);
+                continue;
+            }
+            if (msg.delta) |d| try self.appendDelta(d, channels, ctx, on_chunk);
+            if (msg.done) return self.finish(msg, channels, ctx, on_chunk);
+        }
+    }
+
+    fn reportError(self: *Self, e: []const u8) Error {
+        self.diag.* = self.arena.dupe(u8, e) catch return error.OutOfMemory;
+        self.r.last_used = .now(self.io, .awake);
+        // The runner shortened its context to fit the GPU, and this
+        // prompt needs more: once more with the whole context.
+        if (!self.full_ctx and self.r.ctx < self.r.requested_ctx and std.mem.startsWith(u8, e, too_long_for_context)) {
+            self.retry_full.* = true;
+            return error.LocalFailed;
+        }
+        metrics.requestFailed(self.io);
+        return error.LocalFailed;
+    }
+
+    fn setFormat(self: *Self, format: chat_format.Format, initial_thinking: bool) Error!void {
+        const rfmt = chat_format.reasoning(format);
+        if (self.have_channel or (initial_thinking and rfmt == null)) {
+            self.deadline.finish();
+            stop(self.io, self.s);
+            self.diag.* = "Invalid model channel metadata.";
+            return error.LocalFailed;
+        }
+        self.normalized = ai_stream.Stream.init(self.arena, if (initial_thinking) rfmt else null);
+        self.have_channel = true;
+    }
+
+    fn appendTemplateDelta(self: *Self, msg: ChatLine, comptime channels: bool, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void) Error!void {
+        // Already split by the model's template: no channels to find.
+        if (msg.reasoning) |t| if (channels) on_chunk(ctx, .{ .channel = .thinking, .text = t });
+        if (msg.content) |t| {
+            try self.text.appendSlice(self.arena, t);
+            on_chunk(ctx, if (channels) .{ .channel = .answer, .text = t } else t);
+        }
+    }
+
+    fn reportProgress(self: *Self, msg: ChatLine) void {
+        // The runner's progress line (the prompt's size, then the speed
+        // while generating): only the in-flight stats change.
+        metrics.requestProgress(self.io, .{
+            .prompt_tokens = msg.prompt_tokens,
+            .prompt_ms = msg.prompt_ms,
+            .gen_tokens = msg.gen_tokens,
+            .gen_ms = msg.gen_ms,
+        });
+        self.observed.promptTokens = msg.prompt_tokens;
+        self.observed.cachedTokens = msg.cached_tokens;
+        self.observed.evaluatedTokens = (msg.processed_tokens orelse msg.prompt_tokens) -| msg.cached_tokens;
+        self.observed.prefillMs = msg.prompt_ms;
+        self.observed.generatedTokens = msg.gen_tokens;
+        self.observed.generationMs = msg.gen_ms;
+        const prefilling = if (msg.stage) |stage| std.mem.eql(u8, stage, "prefilling") else false;
+        if (self.observer) |o| o.emit(.{ .stage = if (prefilling) .prefilling else .generating, .stats = self.observed, .prefilledTokens = msg.processed_tokens });
+    }
+
+    fn appendDelta(self: *Self, d: []const u8, comptime channels: bool, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void) Error!void {
+        if (channels) {
+            if (!self.have_channel) {
+                self.deadline.finish();
+                stop(self.io, self.s);
+                self.diag.* = "The model runner did not declare its output channel.";
+                return error.LocalFailed;
+            }
+            self.normalized.feed(d, ctx, on_chunk) catch |err| {
+                self.deadline.finish();
+                stop(self.io, self.s);
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                self.diag.* = ai_stream.limit_message;
+                return error.LocalFailed;
+            };
+        } else {
+            try self.text.appendSlice(self.arena, d);
+            on_chunk(ctx, d);
+        }
+    }
+
+    fn finish(self: *Self, msg: ChatLine, comptime channels: bool, ctx: anytype, comptime on_chunk: fn (@TypeOf(ctx), if (channels) ai_stream.Delta else []const u8) void) Error!Result {
+        self.observed.promptTokens = msg.prompt_tokens;
+        self.observed.cachedTokens = msg.cached_tokens;
+        self.observed.evaluatedTokens = msg.prompt_tokens -| msg.cached_tokens;
+        self.observed.prefillMs = msg.prompt_ms;
+        self.observed.generatedTokens = msg.gen_tokens;
+        self.observed.generationMs = msg.gen_ms;
+        self.observed.requests = 1;
+        if (self.observer) |o| o.emit(.{ .stage = .complete, .stats = self.observed, .prefilledTokens = msg.prompt_tokens });
+        if (channels) (if (msg.cancelled or msg.truncated) self.normalized.cancel(ctx, on_chunk) else self.normalized.finish(ctx, on_chunk)) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.diag.* = ai_stream.limit_message;
+            return error.LocalFailed;
+        };
+        self.r.last_used = .now(self.io, .awake);
+        // The generation speed, for the log: what to blame when a big
+        // model crawls (GPU layers, expert offload, context size).
+        if (msg.gen_ms >= 100 and msg.gen_tokens > 0) {
+            log.info("built-in model: {d} tokens in {d} ms ({d:.1} tok/self.s); prompt {d} tokens in {d} ms", .{
+                msg.gen_tokens, msg.gen_ms, @as(f64, @floatFromInt(msg.gen_tokens)) * 1000.0 / @as(f64, @floatFromInt(msg.gen_ms)), msg.prompt_tokens, msg.prompt_ms,
+            });
+        }
+        metrics.requestDone(self.io, std.Io.Clock.real.now(self.io).toSeconds(), .{
+            .prompt_tokens = msg.prompt_tokens,
+            .gen_tokens = msg.gen_tokens,
+            .prompt_ms = msg.prompt_ms,
+            .gen_ms = msg.gen_ms,
+        });
+        if (msg.cancelled and self.deadline.timed_out.load(.acquire)) {
+            self.diag.* = "The built-in model took too long (over 15 minutes) and was stopped.";
+            return error.LocalFailed;
+        }
+        self.deadline.finish(); // before a keep_alive of 0 kills the runner
+        keepAlive(self.io, self.s, self.r, self.keep_alive_ms);
+        return .{
+            .text = if (channels and !self.template_request) self.normalized.answer.items else self.text.items,
+            .truncated = msg.truncated,
+            .cancelled = msg.cancelled,
+            .prompt_tokens = msg.prompt_tokens,
+            .gen_tokens = msg.gen_tokens,
+            .prompt_ms = msg.prompt_ms,
+            .gen_ms = msg.gen_ms,
+            .message = msg.message,
+        };
+    }
+};
+
+/// What the runner says about a batch of embeddings, beside the vectors.
+pub const EmbedInfo = struct {
+    /// The file's name without `.gguf`.
+    model: []const u8 = "",
+    /// Each text's length in the model's tokens (empty from an old runner).
+    tokens: []const usize = &.{},
+    /// Each text: only its first `n_ctx` tokens were read.
+    truncated: []const bool = &.{},
+    /// The tokens the model reads of one text.
+    n_ctx: usize = 0,
+    /// "sha256:<hex>" of the model file ("" when unknown).
+    digest: []const u8 = "",
+    /// Set when `reject_overflow` refused the request: the text that is
+    /// too long.
+    overflow: ?Overflow = null,
+
+    pub const Overflow = struct { index: usize = 0, tokens: usize = 0, n_ctx: usize = 0 };
+};
+
 /// Embed `texts` with the runner's embedding model (`cfg.embed_model`), one
-/// L2-normalized vector each; the model's name in `model_out`. Results point
-/// into `arena`.
+/// L2-normalized vector each; what the runner reports about them in `info`.
+/// A text longer than the model reads is embedded from its start, or, with
+/// `reject_overflow`, fails the request (`info.overflow` names it). Results
+/// point into `arena`.
+pub const EmbeddingInput = struct {
+    texts: []const []const u8,
+    reject_overflow: bool,
+    info: *EmbedInfo,
+    keep_alive_ms: ?u64,
+    diag: *[]const u8,
+};
+
 pub fn embed(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     cfg: Config,
-    texts: []const []const u8,
-    model_out: *[]const u8,
-    keep_alive_ms: ?u64,
-    diag: *[]const u8,
+    input: EmbeddingInput,
 ) Error![]const []const f32 {
+    const texts = input.texts;
+    const reject_overflow = input.reject_overflow;
+    const info = input.info;
+    const keep_alive_ms = input.keep_alive_ms;
+    const diag = input.diag;
     if (cfg.embed_model == null) {
         diag.* = "No embedding model is set up.";
         return error.LocalFailed;
@@ -568,7 +653,7 @@ pub fn embed(
     const r = try ensure(io, s, gpa, arena, embedConfig(cfg), diag);
     const id = r.next_id;
     r.next_id += 1;
-    const line_out = try std.json.Stringify.valueAlloc(arena, .{ .id = id, .cmd = "embed", .texts = texts }, .{});
+    const line_out = try std.json.Stringify.valueAlloc(arena, .{ .id = id, .cmd = "embed", .texts = texts, .reject_overflow = reject_overflow }, .{});
     {
         s.stdin_mutex.lockUncancelable(io);
         defer s.stdin_mutex.unlock(io);
@@ -587,6 +672,11 @@ pub fn embed(
         @"error": ?[]const u8 = null,
         embeddings: []const []const f32 = &.{},
         model: []const u8 = "",
+        tokens: []const usize = &.{},
+        truncated: []const bool = &.{},
+        n_ctx: usize = 0,
+        digest: []const u8 = "",
+        overflow: ?EmbedInfo.Overflow = null,
     };
     while (true) {
         const line = (r.reader.interface.takeDelimiter('\n') catch null) orelse {
@@ -603,10 +693,11 @@ pub fn embed(
         r.last_used = .now(io, .awake);
         if (msg.@"error") |e| {
             diag.* = try arena.dupe(u8, e);
+            info.overflow = msg.overflow;
             return error.LocalFailed;
         }
         if (msg.done) {
-            model_out.* = msg.model;
+            info.* = .{ .model = msg.model, .tokens = msg.tokens, .truncated = msg.truncated, .n_ctx = msg.n_ctx, .digest = msg.digest };
             deadline.finish(); // before a keep_alive of 0 kills the runner
             keepAlive(io, s, r, keep_alive_ms);
             return msg.embeddings;
@@ -620,6 +711,19 @@ pub fn cancel(io: std.Io) void {
     if (!s.busy.load(.acquire)) return;
     s.stdin_mutex.lockUncancelable(io);
     defer s.stdin_mutex.unlock(io);
+    sendCancel(s);
+}
+
+pub fn cancelScoped(io: std.Io, generation: *std.atomic.Value(u64)) void {
+    _ = generation.fetchAdd(1, .acq_rel);
+    const s = &chat_slot;
+    s.stdin_mutex.lockUncancelable(io);
+    defer s.stdin_mutex.unlock(io);
+    const active = s.active_cancellation orelse return;
+    if (active.generation == generation and active.cancelled()) sendCancel(s);
+}
+
+fn sendCancel(s: *Slot) void {
     const w = s.stdin_writer orelse return;
     w.interface.writeAll("{\"cmd\":\"cancel\"}\n") catch return;
     w.interface.flush() catch {};
@@ -631,18 +735,24 @@ pub fn unload(io: std.Io) void {
     unloadEmbeddings(io);
 }
 
-/// Stop the chat runner (waits for an answer being written).
+/// Stop the chat runner and let the worker release its pipes and buffers.
 pub fn unloadChat(io: std.Io) void {
-    chat_slot.mutex.lockUncancelable(io);
-    defer chat_slot.mutex.unlock(io);
-    stop(io, &chat_slot);
+    unloadSlot(io, &chat_slot);
 }
 
-/// Stop the embedding runner.
 pub fn unloadEmbeddings(io: std.Io) void {
-    embed_slot.mutex.lockUncancelable(io);
-    defer embed_slot.mutex.unlock(io);
-    stop(io, &embed_slot);
+    unloadSlot(io, &embed_slot);
+}
+
+fn unloadSlot(io: std.Io, slot: *Slot) void {
+    while (!slot.mutex.tryLock()) {
+        slot.stop_mutex.lockUncancelable(io);
+        if (slot.stop_handle) |handle| handle.stop();
+        slot.stop_mutex.unlock(io);
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
+    }
+    defer slot.mutex.unlock(io);
+    stop(io, slot);
 }
 
 /// The chat model is loaded right now.
@@ -669,38 +779,10 @@ fn lost(io: std.Io, s: *Slot, arena: std.mem.Allocator, diag: *[]const u8) Error
 }
 
 fn tail(io: std.Io, s: *Slot, arena: std.mem.Allocator) []const u8 {
-    s.tail_mutex.lockUncancelable(io);
-    defer s.tail_mutex.unlock(io);
-    const t = std.mem.trim(u8, s.tail_buf[0..s.tail_len], " \t\r\n");
-    return arena.dupe(u8, diagnosticLine(t)) catch "";
-}
-
-fn gpuLoadError(text: []const u8) bool {
-    for ([_][]const u8{ "CUDA error", "out of memory", "cudaMalloc", "Metal", "GGML_ASSERT(buffer)", "failed to allocate", "ErrorOutOfDeviceMemory" }) |marker| {
-        if (std.mem.indexOf(u8, text, marker) != null) return true;
-    }
-    return false;
-}
-
-/// A crash reporter may append unrelated warnings after the actual failure.
-/// Preserve the GPU failure so both the user and the CPU fallback see it.
-fn diagnosticLine(text: []const u8) []const u8 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var last: []const u8 = "";
-    var gpu: ?[]const u8 = null;
-    while (lines.next()) |line| {
-        if (line.len > 0) last = line;
-        if (gpuLoadError(line)) gpu = line;
-    }
-    return gpu orelse last;
-}
-
-test "GPU fallback survives trailing crash reporter warnings" {
-    const diagnostic = diagnosticLine("cudaMalloc failed: out of memory\nGGML_ASSERT(buffer) failed\nwarning: terminal does not support styling\n");
-    try std.testing.expect(gpuLoadError(diagnostic));
-    try std.testing.expectEqualStrings("GGML_ASSERT(buffer) failed", diagnostic);
-    try std.testing.expectEqualStrings("unsupported model file", diagnosticLine("loading\nunsupported model file\n"));
-    try std.testing.expect(!gpuLoadError("unsupported model file"));
+    s.stderr_tail.mutex.lockUncancelable(io);
+    defer s.stderr_tail.mutex.unlock(io);
+    const t = std.mem.trim(u8, s.stderr_tail.buffer[0..s.stderr_tail.len], " \t\r\n");
+    return arena.dupe(u8, diagnostics.diagnosticLine(t)) catch "";
 }
 
 /// The slot's runner for `cfg`, started (and the model loaded) if needed.
@@ -720,7 +802,7 @@ fn ensure(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator
         diag.* = std.fmt.allocPrint(arena, "The model file is missing: {s}. Download it in Settings → Built-in models.", .{file}) catch "The model file is missing.";
         return error.LocalFailed;
     };
-    return start(io, s, gpa, arena, cfg, key, diag) catch |err| {
+    return start(io, s, gpa, arena, .{ .cfg = cfg, .key = key, .diag = diag }) catch |err| {
         // The GPU ran out of memory mid-load (llama.cpp aborts then). Two
         // strikes before the CPU: the first failure is often the previous
         // runner's VRAM not released yet (a kill returns before the driver
@@ -732,7 +814,7 @@ fn ensure(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator
         }
         log.warn("GPU load failed ({s}); retrying after the previous runner's memory release", .{diag.*});
         std.Io.sleep(io, .fromSeconds(3), .awake) catch {};
-        if (start(io, s, gpa, arena, cfg, key, diag)) |r| return r else |again| switch (again) {
+        if (start(io, s, gpa, arena, .{ .cfg = cfg, .key = key, .diag = diag })) |r| return r else |again| switch (again) {
             error.GpuFailed => {},
             error.LocalFailed => return error.LocalFailed,
             error.OutOfMemory => return error.OutOfMemory,
@@ -740,7 +822,7 @@ fn ensure(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator
         log.warn("GPU load failed again ({s}); loading on the CPU", .{diag.*});
         var cpu = cfg;
         cpu.gpu = false;
-        return start(io, s, gpa, arena, cpu, key, diag) catch |e| switch (e) {
+        return start(io, s, gpa, arena, .{ .cfg = cpu, .key = key, .diag = diag }) catch |e| switch (e) {
             error.GpuFailed => error.LocalFailed,
             else => |x| x,
         };
@@ -748,42 +830,29 @@ fn ensure(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator
 }
 
 /// Start the helper for `cfg` and wait until its model is loaded.
-fn start(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: Config, key: []const u8, diag: *[]const u8) (Error || error{GpuFailed})!*Runner {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ cfg.exe, "--llm-helper", "--ctx", try std.fmt.allocPrint(arena, "{d}", .{cfg.ctx}) });
-    if (cfg.model.len > 0) try argv.appendSlice(arena, &.{ "--model", cfg.model });
-    if (cfg.mmproj) |m| try argv.appendSlice(arena, &.{ "--mmproj", m });
-    if (cfg.embed_model) |m| try argv.appendSlice(arena, &.{ "--embed-model", m });
-    try argv.appendSlice(arena, &.{ "--kv-type", cfg.kv_type, "--flash-attn", cfg.flash_attn });
-    if (cfg.min_ctx > 0) try argv.appendSlice(arena, &.{ "--min-ctx", try std.fmt.allocPrint(arena, "{d}", .{cfg.min_ctx}) });
-    if (!cfg.gpu) try argv.append(arena, "--cpu");
-    if (cfg.moe_pct > 0) try argv.appendSlice(arena, &.{ "--moe-pct", try std.fmt.allocPrint(arena, "{d}", .{cfg.moe_pct}) });
-    var child = std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .create_no_window = true,
-    }) catch |err| {
+const StartOptions = struct {
+    cfg: Config,
+    key: []const u8,
+    diag: *[]const u8,
+};
+
+fn start(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator, options: StartOptions) (Error || error{GpuFailed})!*Runner {
+    const cfg = options.cfg;
+    const key = options.key;
+    const diag = options.diag;
+    const argv = try runnerArgs(arena, cfg);
+    var child = runner_process.spawn(io, argv) catch |err| {
         diag.* = std.fmt.allocPrint(arena, "Could not start GhostPen's built-in model runner ({s}).", .{@errorName(err)}) catch "Could not start GhostPen's built-in model runner.";
         return error.LocalFailed;
     };
 
-    const r = gpa.create(Runner) catch {
-        child.kill(io);
-        return error.OutOfMemory;
-    };
-    // A reply is one line: a batch of embeddings (768 floats each) is large;
-    // pages are only touched as used.
-    const buf = gpa.alloc(u8, 16 * 1024 * 1024) catch {
-        gpa.destroy(r);
-        child.kill(io);
-        return error.OutOfMemory;
-    };
+    const storage = try runner_process.allocate(Runner, io, gpa, &child, 16 * 1024 * 1024);
+    const r = storage.runner;
+    const buf = storage.buffer;
     const owned_key = gpa.dupe(u8, key) catch {
         gpa.free(buf);
         gpa.destroy(r);
-        child.kill(io);
+        child.deinit(io);
         return error.OutOfMemory;
     };
     r.* = .{
@@ -798,14 +867,15 @@ fn start(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator,
         .idle_minutes = cfg.idle_minutes,
         .requested_ctx = cfg.ctx,
     };
-    r.reader = r.child.stdout.?.readerStreaming(io, r.stdout_buf);
-    r.stdin = r.child.stdin.?.writerStreaming(io, &r.stdin_buf);
+    r.reader = r.child.child.stdout.?.readerStreaming(io, r.stdout_buf);
+    r.stdin = r.child.child.stdin.?.writerStreaming(io, &r.stdin_buf);
     gpa_global = gpa;
-    s.tail_mutex.lockUncancelable(io);
-    s.tail_len = 0;
-    s.tail_mutex.unlock(io);
+    s.stderr_tail.clear(io);
     s.runner = r;
-    r.stderr_thread = std.Thread.spawn(.{}, drainStderr, .{ io, s, r.child.stderr.? }) catch {
+    s.stop_mutex.lockUncancelable(io);
+    s.stop_handle = r.child.stop_handle;
+    s.stop_mutex.unlock(io);
+    r.stderr_thread = std.Thread.spawn(.{}, diagnostics.Tail.drain, .{ &s.stderr_tail, io, r.child.child.stderr.?, &logRunnerStderr }) catch {
         // Nothing would drain stderr: the helper could block on it.
         stop(io, s);
         diag.* = "Could not start GhostPen's built-in model runner (no thread).";
@@ -817,28 +887,7 @@ fn start(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator,
         s.stdin_writer = &r.stdin;
     }
 
-    // Wait for the ready line (the model loads in the helper); anything else
-    // a GPU backend prints on stdout first is skipped.
-    const Ready = struct { ready: bool = false, ctx: u32 = 0, gpu: ?[]const u8 = null, load_ms: u64 = 0 };
-    var deadline: Deadline = .{ .child = &r.child, .kill_after_ms = load_timeout_ms };
-    deadline.start(io);
-    const ready: Ready = while (true) {
-        const line = (r.reader.interface.takeDelimiter('\n') catch null) orelse {
-            deadline.finish();
-            stop(io, s);
-            const why = tail(io, s, arena);
-            diag.* = if (deadline.timed_out.load(.acquire))
-                "The built-in model took more than 10 minutes to load and was stopped."
-            else
-                std.fmt.allocPrint(arena, "The built-in model could not be loaded{s}{s}", .{ if (why.len > 0) ": " else ".", why }) catch "The built-in model could not be loaded.";
-            const gpu_error = gpuLoadError(why);
-            if (cfg.gpu and gpu_error and !deadline.timed_out.load(.acquire)) return error.GpuFailed;
-            return error.LocalFailed;
-        };
-        const parsed = std.json.parseFromSliceLeaky(Ready, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
-        if (parsed.ready) break parsed;
-    };
-    deadline.finish();
+    const ready = try readReady(io, s, arena, r, cfg.gpu, diag);
     r.ctx = ready.ctx;
     r.gpu = gpa.dupe(u8, ready.gpu orelse "CPU") catch &.{};
     s.is_loaded.store(true, .release);
@@ -852,57 +901,47 @@ fn start(io: std.Io, s: *Slot, gpa: std.mem.Allocator, arena: std.mem.Allocator,
     return r;
 }
 
-/// A watchdog for a blocking read from the helper: after `cancel_after_ms`
-/// it asks the running request to stop; after `kill_after_ms` it kills the
-/// helper (which ends the read with EOF).
-const Deadline = struct {
-    child: *std.process.Child,
-    cancel_after_ms: ?u64 = null,
-    kill_after_ms: u64,
-    done: std.atomic.Value(bool) = .init(false),
-    timed_out: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-
-    fn start(self: *Deadline, io: std.Io) void {
-        self.thread = std.Thread.spawn(.{}, run, .{ self, io }) catch null;
-    }
-
-    /// Stop watching (idempotent).
-    fn finish(self: *Deadline) void {
-        self.done.store(true, .release);
-        if (self.thread) |t| t.join();
-        self.thread = null;
-    }
-
-    fn run(self: *Deadline, io: std.Io) void {
-        var waited: u64 = 0;
-        var cancelled = false;
-        while (!self.done.load(.acquire)) : (waited += 100) {
-            std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
-            if (self.cancel_after_ms) |ms| if (!cancelled and waited >= ms) {
-                cancelled = true;
-                self.timed_out.store(true, .release);
-                cancel(io);
-            };
-            if (waited >= self.kill_after_ms) {
-                self.timed_out.store(true, .release);
-                killOnly(self.child);
-                return;
-            }
-        }
-    }
-};
-
-/// Send the process a kill signal without reaping it (`stop` waits for it).
-fn killOnly(child: *std.process.Child) void {
-    const id = child.id orelse return;
-    switch (builtin.os.tag) {
-        .windows => _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1)),
-        else => std.posix.kill(id, std.posix.SIG.KILL) catch {},
-    }
+fn runnerArgs(arena: std.mem.Allocator, cfg: Config) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ cfg.exe, "--llm-helper", "--ctx", try std.fmt.allocPrint(arena, "{d}", .{cfg.ctx}) });
+    if (cfg.model.len > 0) try argv.appendSlice(arena, &.{ "--model", cfg.model });
+    if (cfg.mmproj) |m| try argv.appendSlice(arena, &.{ "--mmproj", m });
+    if (cfg.embed_model) |m| try argv.appendSlice(arena, &.{ "--embed-model", m });
+    try argv.appendSlice(arena, &.{ "--kv-type", cfg.kv_type, "--flash-attn", cfg.flash_attn });
+    if (cfg.min_ctx > 0) try argv.appendSlice(arena, &.{ "--min-ctx", try std.fmt.allocPrint(arena, "{d}", .{cfg.min_ctx}) });
+    if (!cfg.gpu) try argv.append(arena, "--cpu");
+    if (cfg.moe_pct > 0) try argv.appendSlice(arena, &.{ "--moe-pct", try std.fmt.allocPrint(arena, "{d}", .{cfg.moe_pct}) });
+    return argv.items;
 }
 
-/// Kill the slot's runner and free it. Caller holds `s.mutex`.
+const RunnerReady = struct { ready: bool = false, ctx: u32 = 0, gpu: ?[]const u8 = null, load_ms: u64 = 0 };
+
+fn readReady(io: std.Io, s: *Slot, arena: std.mem.Allocator, r: *Runner, use_gpu: bool, diag: *[]const u8) (Error || error{GpuFailed})!RunnerReady {
+    // Wait for the ready line (the model loads in the helper); anything else
+    // a GPU backend prints on stdout first is skipped.
+    var deadline: Deadline = .{ .child = &r.child, .kill_after_ms = load_timeout_ms };
+    deadline.start(io);
+    const ready: RunnerReady = while (true) {
+        const line = (r.reader.interface.takeDelimiter('\n') catch null) orelse {
+            deadline.finish();
+            stop(io, s);
+            const why = tail(io, s, arena);
+            diag.* = if (deadline.timed_out.load(.acquire))
+                "The built-in model took more than 10 minutes to load and was stopped."
+            else
+                std.fmt.allocPrint(arena, "The built-in model could not be loaded{s}{s}", .{ if (why.len > 0) ": " else ".", why }) catch "The built-in model could not be loaded.";
+            const gpu_error = diagnostics.gpuLoadError(why);
+            if (use_gpu and gpu_error and !deadline.timed_out.load(.acquire)) return error.GpuFailed;
+            return error.LocalFailed;
+        };
+        const parsed = std.json.parseFromSliceLeaky(RunnerReady, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
+        if (parsed.ready) break parsed;
+    };
+    deadline.finish();
+    return ready;
+}
+
+/// Kill the slot's runner and free it. The caller holds its mutex.
 fn stop(io: std.Io, s: *Slot) void {
     const r = s.runner orelse return;
     {
@@ -911,12 +950,15 @@ fn stop(io: std.Io, s: *Slot) void {
         s.stdin_writer = null;
     }
     s.runner = null;
+    s.stop_mutex.lockUncancelable(io);
+    s.stop_handle = null;
+    s.stop_mutex.unlock(io);
     s.is_loaded.store(false, .release);
     // Kill, let the stderr drain see EOF and end, then reap (which closes
     // the pipes): never close a pipe another thread still reads.
-    killOnly(&r.child);
+    r.child.stop();
     if (r.stderr_thread) |t| t.join();
-    r.child.kill(io);
+    r.child.deinit(io);
     gpa_global.free(r.key);
     gpa_global.free(r.stdout_buf);
     if (r.gpu.len > 0) gpa_global.free(r.gpu);
@@ -924,33 +966,9 @@ fn stop(io: std.Io, s: *Slot) void {
     log.info("{s} unloaded", .{s.name});
 }
 
-fn drainStderr(io: std.Io, s: *Slot, file: std.Io.File) void {
-    var buf: [4096]u8 = undefined;
-    var reader = file.readerStreaming(io, &buf);
-    while (true) {
-        const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                reader.interface.toss(reader.interface.buffered().len);
-                continue;
-            },
-            else => return,
-        } orelse return;
-        // Errors and the load's own notes (GPU split, expert offload): the
-        // only trace of a failed load, and low volume (the helper filters
-        // llama.cpp's chatter to errors).
-        log.info("runner: {s}", .{line});
-        s.tail_mutex.lockUncancelable(io);
-        defer s.tail_mutex.unlock(io);
-        const keep = @min(line.len + 1, s.tail_buf.len);
-        if (s.tail_len + keep > s.tail_buf.len) {
-            const drop = s.tail_len + keep - s.tail_buf.len;
-            std.mem.copyForwards(u8, s.tail_buf[0 .. s.tail_len - drop], s.tail_buf[drop..s.tail_len]);
-            s.tail_len -= drop;
-        }
-        @memcpy(s.tail_buf[s.tail_len..][0 .. keep - 1], line[line.len - (keep - 1) ..]);
-        s.tail_buf[s.tail_len + keep - 1] = '\n';
-        s.tail_len += keep;
-    }
+fn logRunnerStderr(line: []const u8) void {
+    // Errors and load notes (GPU split, expert offload).
+    log.info("runner: {s}", .{line});
 }
 
 /// Stop each runner once it's been idle long enough: its request's

@@ -5,7 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const oriel = @import("oriel");
-const main = @import("main.zig");
+const services = @import("app_services.zig");
+const devices = @import("audio_devices.zig");
 const models = @import("models.zig");
 const stt_server = @import("stt_server.zig");
 const meetings = @import("meetings.zig");
@@ -15,7 +16,7 @@ const voices = @import("voices.zig");
 const speakers = @import("speakers.zig");
 
 const App = oriel.App;
-const events = main.events;
+const events = @import("app_events.zig").events;
 const audio = oriel.audio_capture;
 const log = std.log.scoped(.captions);
 const gpa = std.heap.smp_allocator;
@@ -38,7 +39,7 @@ pub fn init() void {
     if (builtin.os.tag == .macos) if (std.Thread.spawn(.{}, warmUpMetal, .{})) |t| t.detach() else |_| {};
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    if (main.shared.get(main.io, arena.allocator())) |s| {
+    if (services.context.?.shared.get(services.io(), arena.allocator())) |s| {
         translate_live.store(s.captions.aiTranslate, .release);
         meeting_live.store(s.meetings.enabled, .release);
     } else |_| {}
@@ -49,7 +50,7 @@ pub fn init() void {
 /// the runner loads the captions/dictation model in the background, so the
 /// first dictation after an update doesn't wait; it stops again when idle.
 fn warmUpMetal() void {
-    main.io.sleep(.fromSeconds(5), .awake) catch return;
+    services.io().sleep(.fromSeconds(5), .awake) catch return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -57,30 +58,30 @@ fn warmUpMetal() void {
     const base = oriel.paths.appData(arena, .{ .name = "GhostPen" }) catch return;
     const marker = std.fs.path.join(arena, &.{ base, "whisper-warm-version" }) catch return;
     const cwd = std.Io.Dir.cwd();
-    if (cwd.readFileAlloc(main.io, marker, arena, .limited(64))) |seen| {
+    if (cwd.readFileAlloc(services.io(), marker, arena, .limited(64))) |seen| {
         if (std.mem.eql(u8, std.mem.trim(u8, seen, " \t\r\n"), version)) return;
     } else |_| {}
-    const s = main.shared.get(main.io, arena) catch return;
-    if (!models.isDownloaded(main.io, gpa, s.captions.model)) return;
-    const began = std.Io.Clock.awake.now(main.io);
-    models.ensure(main.io, gpa, s.captions.model) catch |err| return log.warn("whisper warm-up: {s}", .{@errorName(err)});
-    log.info("whisper warm-up for {s} took {d} ms", .{ version, began.durationTo(std.Io.Clock.awake.now(main.io)).toMilliseconds() });
-    cwd.writeFile(main.io, .{ .sub_path = marker, .data = version }) catch {};
+    const s = services.context.?.shared.get(services.io(), arena) catch return;
+    if (!models.isDownloaded(services.io(), gpa, s.captions.model)) return;
+    const began = std.Io.Clock.awake.now(services.io());
+    models.ensure(services.io(), gpa, s.captions.model) catch |err| return log.warn("whisper warm-up: {s}", .{@errorName(err)});
+    log.info("whisper warm-up for {s} took {d} ms", .{ version, began.durationTo(std.Io.Clock.awake.now(services.io())).toMilliseconds() });
+    cwd.writeFile(services.io(), .{ .sub_path = marker, .data = version }) catch {};
 }
 
 pub fn settingsChanged() void {
     init_translate: {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const s = main.shared.get(main.io, arena.allocator()) catch break :init_translate;
+        const s = services.context.?.shared.get(services.io(), arena.allocator()) catch break :init_translate;
         translate_live.store(s.captions.aiTranslate, .release);
         meeting_live.store(s.meetings.enabled, .release);
     }
 }
 
 pub fn isRunning() bool {
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     // Keep Stop available after a capture error until teardown saves any
     // recorded audio. A failed source must not strand an owned session.
     return if (session) |s| s.mode == .captions else false;
@@ -97,6 +98,7 @@ var cancel_gen: std.atomic.Value(u64) = .init(0);
 const Session = struct {
     mode: CaptureMode,
     running: std.atomic.Value(bool) = .init(true),
+    cancelled: std.atomic.Value(bool) = .init(false),
     /// 0 opening the audio source, 1 open, 2 failed (start() waits for it).
     opened: std.atomic.Value(u8) = .init(0),
     capture_thread: ?std.Thread = null,
@@ -156,10 +158,10 @@ const Session = struct {
         return s;
     }
 
-    /// Stop the threads and free everything (blocks while a transcription
-    /// or translation in flight finishes: never call it on the UI thread).
+    /// Stop transcription and join the capture and caption workers.
     fn destroy(s: *Session) void {
         s.running.store(false, .release);
+        s.cancelled.store(true, .release);
         if (s.capture_thread) |t| t.join();
         if (s.mic_thread) |t| t.join();
         if (s.worker_thread) |t| t.join();
@@ -181,20 +183,20 @@ const Session = struct {
 
     /// Owns the audio stream: opened, read and closed on this thread.
     fn append(s: *Session, part: []const f32) void {
-        s.buf_mutex.lockUncancelable(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
         if (s.rec) |r| r.writeOthers(part);
         if (s.mode == .captions) appendTo(&s.samples, part);
         const lvl = s.noteLevel(part);
-        s.buf_mutex.unlock(main.io);
+        s.buf_mutex.unlock(services.io());
         if (lvl) |l| events.emit(.@"ghostpen://caption-level", l);
     }
 
     fn appendMic(s: *Session, part: []const f32) void {
-        s.buf_mutex.lockUncancelable(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
         if (s.rec) |r| r.writeMe(part);
         if (s.mode == .captions) appendTo(&s.mic_samples, part);
         const lvl = s.noteLevel(part);
-        s.buf_mutex.unlock(main.io);
+        s.buf_mutex.unlock(services.io());
         if (lvl) |l| events.emit(.@"ghostpen://caption-level", l);
     }
 
@@ -223,10 +225,10 @@ const Session = struct {
         var stream = audio.Stream.open(s.mic_source, "GhostPen meeting microphone", rate) catch |err| {
             log.warn("open the microphone: {s}", .{@errorName(err)});
             emitError("The microphone didn't open ({s}): recording system audio only.", .{@errorName(err)});
-            s.buf_mutex.lockUncancelable(main.io);
+            s.buf_mutex.lockUncancelable(services.io());
             s.mic = false;
             if (s.rec) |r| meetings.dropMic(r);
-            s.buf_mutex.unlock(main.io);
+            s.buf_mutex.unlock(services.io());
             return;
         };
         defer stream.close();
@@ -243,7 +245,7 @@ const Session = struct {
     fn captureLoop(s: *Session) void {
         if (models.test_audio != null) {
             s.opened.store(1, .release);
-            return models.feedTestAudio(main.io, &s.running, s, append);
+            return models.feedTestAudio(services.io(), &s.running, s, append);
         }
         var stream = audio.Stream.open(s.source, if (s.mode == .meeting) "GhostPen meeting" else "GhostPen captions", rate) catch |err| {
             log.warn("open audio source: {s}", .{@errorName(err)});
@@ -268,7 +270,7 @@ const Session = struct {
     /// translate it when asked) and emit the caption.
     fn workerLoop(s: *Session) void {
         while (s.running.load(.acquire)) {
-            main.io.sleep(.fromMilliseconds(200), .awake) catch return;
+            services.io().sleep(.fromMilliseconds(200), .awake) catch return;
             if (s.take(&s.samples)) |chunk| {
                 defer gpa.free(chunk);
                 s.caption(chunk, false);
@@ -286,7 +288,8 @@ const Session = struct {
         defer arena.deinit();
         // The microphone's silence between your turns: not worth a pass.
         if (mic and store.silent(chunk)) return;
-        const raw = models.transcribe(main.io, gpa, s.model, chunk, s.language, s.whisper_translate) catch |err| {
+        const raw = models.transcribeUntil(services.io(), gpa, s.model, chunk, .{ .language = s.language, .translate = s.whisper_translate, .cancel = &s.cancelled }) catch |err| {
+            if (s.cancelled.load(.acquire)) return;
             emitError("Transcription failed ({s}).", .{@errorName(err)});
             return;
         };
@@ -310,7 +313,7 @@ const Session = struct {
         }
 
         if (translate_live.load(.acquire)) {
-            if (main.translateText(arena.allocator(), text, s.target_lang)) |t| {
+            if (services.context.?.translateText(arena.allocator(), text, s.target_lang)) |t| {
                 events.emit(.@"ghostpen://caption", .{ .text = t, .translated = true, .speaker = speaker, .name = name });
                 return;
             } else |err| log.warn("translation failed ({s}); showing the original", .{@errorName(err)});
@@ -325,8 +328,8 @@ const Session = struct {
 
     /// `list`'s audio once there's a chunk's worth, else null. Caller frees.
     fn take(s: *Session, list: *std.ArrayList(f32)) ?[]f32 {
-        s.buf_mutex.lockUncancelable(main.io);
-        defer s.buf_mutex.unlock(main.io);
+        s.buf_mutex.lockUncancelable(services.io());
+        defer s.buf_mutex.unlock(services.io());
         if (list.items.len < s.chunk_samples) return null;
         const out = list.toOwnedSlice(gpa) catch return null;
         return out;
@@ -384,8 +387,9 @@ fn pickSource(device: []const u8) ![:0]u8 {
 /// loopback under. null: pactl is missing, or the sink has no monitor in the
 /// list. Caller frees.
 fn defaultSinkMonitor(sources: []const audio.Source) !?[:0]u8 {
-    const run = std.process.run(gpa, main.io, .{
+    const run = @import("process_tree.zig").run(gpa, services.io(), .{
         .argv = &.{ "pactl", "get-default-sink" },
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(750) } },
     }) catch |err| {
         log.debug("default sink: pactl ({s})", .{@errorName(err)});
         return null;
@@ -408,8 +412,8 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 fn acquireStart(mode: CaptureMode) !u64 {
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     if (starting != null or stopping or session != null)
         return oriel.ipc.fail("Audio capture is already active or finishing. Stop it before starting a new recording.", .{});
     starting = mode;
@@ -417,9 +421,9 @@ fn acquireStart(mode: CaptureMode) !u64 {
 }
 
 fn releaseStart() void {
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     starting = null;
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
 }
 
 fn prepareMeeting(sess: *Session, s: @import("settings.zig").Settings, arena: std.mem.Allocator) !void {
@@ -433,8 +437,8 @@ fn prepareMeeting(sess: *Session, s: @import("settings.zig").Settings, arena: st
         const model = if (s.meetings.speakerModel.len > 0) s.meetings.speakerModel else speakers.default_model;
         if (speakers.isDownloaded(arena, model)) {
             sess.speaker_model = try gpa.dupe(u8, model);
-            const path = meetings.voicesPath(arena) catch "";
-            sess.known_voices = (voices.load(main.io, sess.known.allocator(), path) catch voices.File{}).voices;
+            const path = voices.dataPath(arena) catch "";
+            sess.known_voices = (voices.load(services.io(), sess.known.allocator(), path) catch voices.File{}).voices;
         }
     }
     if (with_mic) {
@@ -458,7 +462,7 @@ fn openSession(sess: *Session) !void {
     const limit: u32 = if (asks) 125_000 else 3000;
     var waited: u32 = 0;
     while (sess.opened.load(.acquire) == 0 and waited < limit) : (waited += 20) {
-        main.io.sleep(.fromMilliseconds(20), .awake) catch break;
+        services.io().sleep(.fromMilliseconds(20), .awake) catch break;
     }
     if (sess.opened.load(.acquire) != 1) {
         if (asks) return oriel.ipc.fail("GhostPen wasn't allowed to capture what this device plays. Start again and allow it, or pick \"Microphone\" as the source in Settings → Speech.", .{});
@@ -474,10 +478,10 @@ fn start(arena: std.mem.Allocator, mode: CaptureMode) ![]const u8 {
     const gen = try acquireStart(mode);
     defer releaseStart();
 
-    if (models.test_audio == null) try main.ensureMicrophone();
-    const s = try main.shared.get(main.io, arena);
+    if (models.test_audio == null) try services.context.?.ensureMicrophone();
+    const s = try services.context.?.shared.get(services.io(), arena);
     const c = s.captions;
-    if (mode == .captions and !models.isDownloaded(main.io, gpa, c.model))
+    if (mode == .captions and !models.isDownloaded(services.io(), gpa, c.model))
         return oriel.ipc.fail("Whisper model \"{s}\" isn't downloaded yet. Download it in Settings → Captions.", .{c.model});
 
     const source = if (models.test_audio != null) try gpa.dupeZ(u8, "test-audio") else pickSource(c.device) catch |err| return switch (@as(anyerror, err)) {
@@ -493,7 +497,7 @@ fn start(arena: std.mem.Allocator, mode: CaptureMode) ![]const u8 {
     };
     defer gpa.free(source);
     if (mode == .captions)
-        models.ensure(main.io, gpa, c.model) catch |err| return oriel.ipc.fail("Could not load the whisper model \"{s}\" ({s}).", .{ c.model, @errorName(err) });
+        models.ensure(services.io(), gpa, c.model) catch |err| return oriel.ipc.fail("Could not load the whisper model \"{s}\" ({s}).", .{ c.model, @errorName(err) });
 
     const sess = try Session.create(source, c, mode);
     // A meeting that fails to start records under a second: destroy()
@@ -504,14 +508,14 @@ fn start(arena: std.mem.Allocator, mode: CaptureMode) ![]const u8 {
     try openSession(sess);
     const result = try arena.dupe(u8, source);
 
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     if (cancel_gen.load(.acquire) != gen) {
         // Stopped before it was published: the errdefer above destroys it.
-        mutex.unlock(main.io);
+        mutex.unlock(services.io());
         return error.Cancelled;
     }
     session = sess;
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
     if (mode == .captions) events.emit(.@"ghostpen://captions-started", .{});
     return result;
 }
@@ -519,21 +523,22 @@ fn start(arena: std.mem.Allocator, mode: CaptureMode) ![]const u8 {
 /// Stop the running session. The threads are joined off the calling thread,
 /// so the UI never waits for a transcription in flight.
 fn stop(mode: CaptureMode) void {
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     if (starting == mode) _ = cancel_gen.fetchAdd(1, .acq_rel);
     const s = session orelse {
-        mutex.unlock(main.io);
+        mutex.unlock(services.io());
         return;
     };
     if ((mode == .captions and s.mode != .captions) or (mode == .meeting and s.rec == null)) {
-        mutex.unlock(main.io);
+        mutex.unlock(services.io());
         return;
     }
     _ = cancel_gen.fetchAdd(1, .acq_rel);
     session = null;
     stopping = true;
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
     s.running.store(false, .release);
+    s.cancelled.store(true, .release);
     // Not recording any more for the overlay; destroy() still closes the tracks.
     if (s.rec) |r| meetings.markStopped(r);
     if (std.Thread.spawn(.{}, finishStop, .{s})) |t| t.detach() else |err| {
@@ -544,9 +549,9 @@ fn stop(mode: CaptureMode) void {
 
 fn finishStop(s: *Session) void {
     s.destroy();
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     stopping = false;
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
 }
 
 pub const MeetingCaptureStatus = struct {
@@ -557,8 +562,8 @@ pub const MeetingCaptureStatus = struct {
 };
 
 pub fn meetingStatus(arena: std.mem.Allocator) !MeetingCaptureStatus {
-    mutex.lockUncancelable(main.io);
-    defer mutex.unlock(main.io);
+    mutex.lockUncancelable(services.io());
+    defer mutex.unlock(services.io());
     return .{
         .starting = starting == .meeting,
         .stopping = stopping,
@@ -577,7 +582,6 @@ pub fn stopMeeting() void {
 }
 
 test "recording-only capture does not buffer audio for live transcription" {
-    main.io = std.testing.io;
     const settings: @import("settings.zig").Captions = .{};
     const recorder = try Session.create("test", settings, .meeting);
     defer recorder.destroy();
@@ -594,7 +598,6 @@ test "recording-only capture does not buffer audio for live transcription" {
 }
 
 test "capture startup is exclusive and cancellation respects its owner" {
-    main.io = std.testing.io;
     const gen = try acquireStart(.meeting);
     defer releaseStart();
     try std.testing.expectError(error.CommandFailed, acquireStart(.captions));
@@ -608,8 +611,8 @@ test "capture startup is exclusive and cancellation respects its owner" {
 /// Show the overlay with its controls (leave ghost mode), at the bottom.
 pub fn open() void {
     // Single-window mode without the floating bar: the app's Captions page.
-    if (!std.mem.eql(u8, main.windowFor("captions"), "captions")) {
-        main.showWindow("captions", false);
+    if (!std.mem.eql(u8, services.context.?.windowFor("captions"), "captions")) {
+        services.context.?.showWindow("captions", false);
         return events.emit(.@"ghostpen://captions-show", .{});
     }
     const w = App.ensureWindow("captions") catch |err| return log.err("captions window: {s}", .{@errorName(err)});
@@ -621,9 +624,9 @@ pub fn open() void {
 
 /// The `--captions` hotkey: stop and hide when running, else show and start.
 pub fn toggle() void {
-    mutex.lockUncancelable(main.io);
+    mutex.lockUncancelable(services.io());
     const blocked = starting != null or stopping or (if (session) |s| s.mode == .meeting else false);
-    mutex.unlock(main.io);
+    mutex.unlock(services.io());
     if (blocked) return;
     if (isRunning()) {
         const t = std.Thread.spawn(.{}, stopAndHide, .{}) catch return;
@@ -669,37 +672,29 @@ const Status = struct {
     recording: ?meetings.RecordingStatus,
 };
 
-/// An audio source for the Settings pickers: `name` is what the settings
-/// store (on Windows an endpoint id, unreadable), `label` what to show.
-pub const Device = struct { name: []const u8, label: []const u8, monitor: bool };
-
-/// The audio sources, system audio included only when `monitors` is set.
-pub fn listDevices(arena: std.mem.Allocator, monitors: bool) ![]const Device {
-    const sources = audio.listSources(gpa) catch |err| return oriel.ipc.fail("Could not list audio devices ({s}).", .{@errorName(err)});
-    defer audio.freeSources(gpa, sources);
-    var list: std.ArrayList(Device) = .empty;
-    for (sources) |src| {
-        if (src.monitor and !monitors) continue;
-        try list.append(arena, .{
-            .name = try arena.dupe(u8, src.name),
-            .label = try arena.dupe(u8, if (src.description.len > 0) src.description else src.name),
-            .monitor = src.monitor,
-        });
-    }
-    return list.items;
-}
-
 pub const Commands = struct {
+    pub fn meetings_recording_status(arena: std.mem.Allocator) !MeetingCaptureStatus {
+        return meetingStatus(arena);
+    }
+
+    pub fn meetings_start_recording(arena: std.mem.Allocator) !?meetings.RecordingStatus {
+        return startMeeting(arena);
+    }
+
+    pub fn meetings_stop_recording(_: std.mem.Allocator) void {
+        stopMeeting();
+    }
+
     pub fn open_captions(_: std.mem.Allocator) void {
         open();
     }
 
     pub fn captions_status(arena: std.mem.Allocator) !Status {
-        const s = try main.shared.get(main.io, arena);
+        const s = try services.context.?.shared.get(services.io(), arena);
         return .{
             .available = true,
             .running = isRunning(),
-            .model_ready = models.isDownloaded(main.io, gpa, s.captions.model),
+            .model_ready = models.isDownloaded(services.io(), gpa, s.captions.model),
             .model = s.captions.model,
             .translate = translate_live.load(.acquire),
             .target_lang = s.captions.targetLang,
@@ -708,8 +703,8 @@ pub const Commands = struct {
         };
     }
 
-    pub fn captions_list_devices(arena: std.mem.Allocator) ![]const Device {
-        return listDevices(arena, true);
+    pub fn captions_list_devices(arena: std.mem.Allocator) ![]const devices.Device {
+        return devices.listDevices(arena, true);
     }
 
     /// "" when a stop came during the start (quietly not capturing).
@@ -717,7 +712,7 @@ pub const Commands = struct {
         const device = start(arena, .captions) catch |err| return if (err == error.Cancelled) "" else err;
         App.runOnMain({}, struct {
             fn show(_: void) void {
-                if (!std.mem.eql(u8, main.windowFor("captions"), "captions")) return; // the page started it
+                if (!std.mem.eql(u8, services.context.?.windowFor("captions"), "captions")) return; // the page started it
                 const w = App.ensureWindow("captions") catch |err| return log.err("captions window: {s}", .{@errorName(err)});
                 w.show();
             }
@@ -736,11 +731,11 @@ pub const Commands = struct {
     pub fn captions_set_translate(_: std.mem.Allocator, args: struct { enable: bool }) !void {
         const Edit = struct {
             enable: bool,
-            pub fn apply(self: @This(), s: *main.Settings) void {
+            pub fn apply(self: @This(), s: *services.Settings) void {
                 s.captions.aiTranslate = self.enable;
             }
         };
-        main.shared.update(main.io, gpa, Edit{ .enable = args.enable }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
+        services.context.?.shared.update(services.io(), gpa, Edit{ .enable = args.enable }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
         translate_live.store(args.enable, .release);
     }
 
@@ -748,16 +743,16 @@ pub const Commands = struct {
     pub fn captions_set_meeting(_: std.mem.Allocator, args: struct { enable: bool }) !void {
         const Edit = struct {
             enable: bool,
-            pub fn apply(self: @This(), s: *main.Settings) void {
+            pub fn apply(self: @This(), s: *services.Settings) void {
                 s.meetings.enabled = self.enable;
             }
         };
-        main.shared.update(main.io, gpa, Edit{ .enable = args.enable }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
+        services.context.?.shared.update(services.io(), gpa, Edit{ .enable = args.enable }) catch |err| return oriel.ipc.fail("Could not save the settings ({s}).", .{@errorName(err)});
         meeting_live.store(args.enable, .release);
     }
 
     pub fn captions_download_model(arena: std.mem.Allocator, args: struct { model: ?[]const u8 = null }) !void {
-        const s = try main.shared.get(main.io, arena);
+        const s = try services.context.?.shared.get(services.io(), arena);
         const id = if (args.model) |m| (if (std.mem.trim(u8, m, " ").len > 0) m else s.captions.model) else s.captions.model;
         return whisper_download_model(arena, .{ .id = id });
     }
@@ -771,27 +766,18 @@ pub const Commands = struct {
 
     pub fn whisper_models_status(arena: std.mem.Allocator) !WhisperStatus {
         return .{
-            .status = try models.status(main.io, gpa, arena),
+            .status = try models.status(services.io(), gpa, arena),
             .downloading = models.isDownloading(),
         };
     }
 
     /// Progress goes to the Settings window as `ghostpen://whisper-download`.
     pub fn whisper_download_model(arena: std.mem.Allocator, args: struct { id: []const u8 }) !void {
-        const Emit = struct {
-            fn progress(_: void, p: models.Progress) void {
-                events.emitTo(main.windowFor("settings"), .@"ghostpen://whisper-download", p) catch {};
-            }
-        };
+        const downloads = @import("app_downloads.zig");
+        const emit = downloads.Emitter(.whisper).progress;
         var status: std.http.Status = .ok;
-        models.download(main.io, gpa, arena, args.id, {}, Emit.progress, &status) catch |err| {
-            if (err == error.Busy) return oriel.ipc.fail("Another model is downloading.", .{});
-            const message: []const u8 = try models.downloadErrorMessage(arena, err, status);
-            Emit.progress({}, .{ .id = args.id, .state = if (err == error.Cancelled) "cancelled" else "error", .message = message });
-            if (err == error.Cancelled) return;
-            return oriel.ipc.fail("{s}", .{message});
-        };
-        Emit.progress({}, .{ .id = args.id, .state = "done" });
+        const result = models.download(services.io(), gpa, arena, .{ .id = args.id, .status_out = &status }, {}, emit);
+        return downloads.finish(arena, args.id, status, result, emit);
     }
 
     pub fn whisper_cancel_download(_: std.mem.Allocator) void {
@@ -799,13 +785,13 @@ pub const Commands = struct {
     }
 
     pub fn whisper_delete_model(arena: std.mem.Allocator, args: struct { id: []const u8 }) !void {
-        const s = try main.shared.get(main.io, arena);
+        const s = try services.context.?.shared.get(services.io(), arena);
         if (std.mem.eql(u8, s.captions.model, args.id))
             return oriel.ipc.fail("Captions and dictation use this model: pick another one first.", .{});
         if (stt_server.modelOverride()) |m| if (std.mem.eql(u8, m, args.id))
             return oriel.ipc.fail("The transcription server uses this model (GHOSTPEN_STT_MODEL).", .{});
         if (!models.validId(args.id)) return oriel.ipc.fail("Invalid model name.", .{});
-        models.remove(main.io, gpa, args.id) catch |err| return if (err == error.Busy)
+        models.remove(services.io(), gpa, args.id) catch |err| return if (err == error.Busy)
             oriel.ipc.fail("Wait for the download to finish (or pause it) first.", .{})
         else
             oriel.ipc.fail("Could not delete the model ({s}).", .{@errorName(err)});

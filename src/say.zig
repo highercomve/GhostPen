@@ -14,7 +14,7 @@
 const std = @import("std");
 const tts = @import("tts.zig");
 const wav = @import("wav.zig");
-const model_server = @import("model_server.zig");
+const discovery = @import("model_discovery.zig");
 
 pub const usage =
     \\Usage: ghostpen say [OPTIONS] [TEXT...]
@@ -40,62 +40,90 @@ pub const usage =
 ;
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8, tts_ready: bool) u8 {
-    var req: tts.Request = .{ .text = "" };
-    var local = false;
-    var quiet = false;
-    var out: ?[]const u8 = null;
-    var words: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        const eql = std.mem.eql;
-        if (eql(u8, a, "-h") or eql(u8, a, "--help")) {
-            std.debug.print("{s}", .{usage});
-            return 0;
-        } else if (eql(u8, a, "--local")) {
-            local = true;
-        } else if (eql(u8, a, "-q") or eql(u8, a, "--quiet")) {
-            quiet = true;
-        } else if (eql(u8, a, "--lang") or eql(u8, a, "--voice") or eql(u8, a, "--model") or eql(u8, a, "--out") or eql(u8, a, "--speed")) {
-            if (i + 1 >= args.len) {
-                std.debug.print("error: {s} needs a value\n\n{s}", .{ a, usage });
-                return 2;
-            }
-            i += 1;
-            if (eql(u8, a, "--lang")) {
-                req.lang = args[i];
-            } else if (eql(u8, a, "--voice")) {
-                req.voice = args[i];
-            } else if (eql(u8, a, "--model")) {
-                req.model = args[i];
-            } else if (eql(u8, a, "--out")) {
-                out = args[i];
-            } else {
-                req.speed = std.fmt.parseFloat(f32, args[i]) catch 0;
-                if (!(req.speed >= 0.25 and req.speed <= 4.0)) {
-                    std.debug.print("error: --speed takes a number from 0.25 to 4\n", .{});
-                    return 2;
-                }
-            }
-        } else {
-            words.append(arena, a) catch return 1;
-        }
-    }
-    req.text = if (words.items.len > 0)
-        std.mem.join(arena, " ", words.items) catch return 1
+    var parsed: Arguments = .{};
+    if (parseArgs(arena, args, &parsed)) |code| return code;
+    parsed.req.text = if (parsed.words.items.len > 0)
+        std.mem.join(arena, " ", parsed.words.items) catch return 1
     else
-        readStdin(io, arena) catch |err| {
+        @import("stdin_text.zig").read(io, arena, 1024 * 1024) catch |err| {
             std.debug.print("error: can't read stdin ({s})\n", .{@errorName(err)});
             return 1;
         };
-    req.text = std.mem.trim(u8, req.text, " \t\r\n");
-    if (req.text.len == 0) {
+    parsed.req.text = std.mem.trim(u8, parsed.req.text, " \t\r\n");
+    if (parsed.req.text.len == 0) {
         std.debug.print("error: nothing to say (give TEXT or pipe it on stdin)\n\n{s}", .{usage});
         return 2;
     }
+    if (parsed.out) |path| return writeSpeech(io, gpa, arena, env, parsed, .{ .path = path, .tts_ready = tts_ready });
+    return speak(io, gpa, arena, env, parsed, tts_ready);
+}
 
-    if (out) |path| return writeSpeech(io, gpa, arena, env, req, path, local, quiet, tts_ready);
+const Arguments = struct {
+    req: tts.Request = .{ .text = "" },
+    local: bool = false,
+    quiet: bool = false,
+    out: ?[]const u8 = null,
+    words: std.ArrayList([]const u8) = .empty,
+};
 
+const Flag = enum { help, local, quiet, lang, voice, model, out, speed };
+const flags = std.StaticStringMap(Flag).initComptime(.{
+    .{ "-h", .help },       .{ "--help", .help },   .{ "--local", .local },
+    .{ "-q", .quiet },      .{ "--quiet", .quiet }, .{ "--lang", .lang },
+    .{ "--voice", .voice }, .{ "--model", .model }, .{ "--out", .out },
+    .{ "--speed", .speed },
+});
+
+fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, parsed: *Arguments) ?u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const flag = flags.get(arg) orelse {
+            parsed.words.append(arena, arg) catch return 1;
+            continue;
+        };
+        switch (flag) {
+            .help => {
+                std.debug.print("{s}", .{usage});
+                return 0;
+            },
+            .local => parsed.local = true,
+            .quiet => parsed.quiet = true,
+            else => {
+                if (i + 1 >= args.len) {
+                    std.debug.print("error: {s} needs a value\n\n{s}", .{ arg, usage });
+                    return 2;
+                }
+                i += 1;
+                if (!setOption(parsed, flag, args[i])) return 2;
+            },
+        }
+    }
+    return null;
+}
+
+fn setOption(parsed: *Arguments, flag: Flag, value: []const u8) bool {
+    switch (flag) {
+        .lang => parsed.req.lang = value,
+        .voice => parsed.req.voice = value,
+        .model => parsed.req.model = value,
+        .out => parsed.out = value,
+        .speed => {
+            parsed.req.speed = std.fmt.parseFloat(f32, value) catch 0;
+            if (!(parsed.req.speed >= 0.25 and parsed.req.speed <= 4.0)) {
+                std.debug.print("error: --speed takes a number from 0.25 to 4\n", .{});
+                return false;
+            }
+        },
+        else => unreachable,
+    }
+    return true;
+}
+
+fn speak(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, parsed: Arguments, tts_ready: bool) u8 {
+    const req = parsed.req;
+    const local = parsed.local;
+    const quiet = parsed.quiet;
     if (!local) switch (viaApp(io, gpa, arena, env, req)) {
         .said => |voice| {
             if (!quiet) std.debug.print("Said it ({s}, through GhostPen).\n", .{voice});
@@ -125,12 +153,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *c
     return 0;
 }
 
-fn readStdin(io: std.Io, arena: std.mem.Allocator) ![]u8 {
-    var buf: [4096]u8 = undefined;
-    var r = std.Io.File.stdin().readerStreaming(io, &buf);
-    return r.interface.allocRemaining(arena, .limited(1024 * 1024));
-}
-
 const Outcome = union(enum) {
     /// The running app said it (with this voice).
     said: []const u8,
@@ -147,12 +169,8 @@ const Answer = struct { status: std.http.Status, body: []const u8 };
 /// (found through the discovery file); waits for the answer. Null: no
 /// running GhostPen (or a stale discovery file).
 fn postToApp(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, route: []const u8, payload: []const u8) ?Answer {
-    const path = model_server.discoveryPath(arena, env) orelse return null;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024)) catch return null;
-    const Discovery = struct { app: []const u8 = "", url: []const u8 = "" };
-    const d = std.json.parseFromSliceLeaky(Discovery, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
-    if (!std.mem.eql(u8, d.app, "GhostPen") or d.url.len == 0) return null;
-    const url = std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimEnd(u8, d.url, "/"), route }) catch return null;
+    const d = discovery.read(io, arena, env) orelse return null;
+    const url = std.fmt.allocPrint(arena, "{s}{s}", .{ d.url, route }) catch return null;
 
     var answer: std.Io.Writer.Allocating = .init(arena);
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -172,10 +190,11 @@ fn postToApp(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: 
 /// file) to speak; waits until it has.
 fn viaApp(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, req: tts.Request) Outcome {
     const body = std.json.Stringify.valueAlloc(arena, .{ .input = req.text, .lang = req.lang, .voice = req.voice, .model = req.model }, .{}) catch return .no_app;
-    const res = postToApp(io, gpa, arena, env, "/speak", body) orelse return .no_app;
-    // An older GhostPen has no /speak: speak here instead.
-    if (res.status == .not_found) return .no_app;
-    if (res.status.class() != .success) return .{ .failed = errorMessage(arena, res.body) };
+    const res = switch (speechResponse(arena, postToApp(io, gpa, arena, env, "/speak", body))) {
+        .success => |answer| answer,
+        .failed => |message| return .{ .failed = message },
+        .no_app => return .no_app,
+    };
     const Said = struct { voice: []const u8 = "" };
     const said = std.json.parseFromSliceLeaky(Said, arena, res.body, .{ .ignore_unknown_fields = true }) catch return .{ .said = "" };
     return .{ .said = said.voice };
@@ -183,7 +202,14 @@ fn viaApp(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *co
 
 /// `--out`: the speech as a WAV file (or stdout for "-"), made by the running
 /// GhostPen when there is one, else here. Exit code.
-fn writeSpeech(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, req: tts.Request, path: []const u8, local: bool, quiet: bool, tts_ready: bool) u8 {
+const WavOutput = struct { path: []const u8, tts_ready: bool };
+
+fn writeSpeech(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, parsed: Arguments, output: WavOutput) u8 {
+    const req = parsed.req;
+    const local = parsed.local;
+    const quiet = parsed.quiet;
+    const path = output.path;
+    const tts_ready = output.tts_ready;
     var wav_bytes: []const u8 = "";
     var made_by: []const u8 = "";
     if (!local) switch (viaAppWav(io, gpa, arena, env, req)) {
@@ -245,11 +271,20 @@ fn viaAppWav(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: 
         .speed = req.speed,
         .response_format = "wav",
     }, .{}) catch return .no_app;
-    const res = postToApp(io, gpa, arena, env, "/v1/audio/speech", body) orelse return .no_app;
-    // An older GhostPen has no such endpoint: synthesize here instead.
+    return switch (speechResponse(arena, postToApp(io, gpa, arena, env, "/v1/audio/speech", body))) {
+        .success => |answer| .{ .made = answer.body },
+        .failed => |message| .{ .failed = message },
+        .no_app => .no_app,
+    };
+}
+
+const SpeechResponse = union(enum) { success: Answer, failed: []const u8, no_app };
+
+fn speechResponse(arena: std.mem.Allocator, response: ?Answer) SpeechResponse {
+    const res = response orelse return .no_app;
     if (res.status == .not_found) return .no_app;
     if (res.status.class() != .success) return .{ .failed = errorMessage(arena, res.body) };
-    return .{ .made = res.body };
+    return .{ .success = res };
 }
 
 /// The message of an OpenAI-style error body ({"error":{"message":...}}), else the body.
