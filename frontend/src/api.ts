@@ -876,6 +876,22 @@ export const researchEmbedPending = (job_id: string, collection_id: number | nul
 /** One block and its neighbours; with `whole_source`, every block of its revision around it. */
 export const researchReadEvidence = (evidence_id: number, context = 2, whole_source = false) =>
   invoke<ResearchEvidence | null>("research_read_evidence", { evidence_id, context, whole_source });
+export interface ResearchAnswer {
+  id: number;
+  source_id: number | null;
+  question: string;
+  answer: string;
+  citations: { n: number; evidence_id: number; title: string; place: string }[];
+  model: string;
+  created_at: number;
+}
+export interface ResearchAnswerChunk { job_id: string; text: string; reset: boolean }
+export const researchChat = (source_id: number | null) => invoke<ResearchAnswer[]>("research_chat", { source_id });
+/** Null when it was stopped. The text streams as `ghostpen://research-answer`. */
+export const researchAsk = (job_id: string, question: string, source_id: number | null, replace: number | null) =>
+  invoke<ResearchAnswer | null>("research_ask", { job_id, question, source_id, replace });
+export const researchAskStop = () => invoke<void>("research_ask_stop");
+export const researchDeleteAnswer = (id: number) => invoke<void>("research_delete_answer", { id });
 export const researchImageData = (evidence_id: number) =>
   invoke<string | null>("research_image_data", { evidence_id });
 export const researchDescribeMissing = (source_id?: number) =>

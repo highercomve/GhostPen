@@ -150,8 +150,8 @@ function inline(text: string): string {
     // Only web links get an href (no javascript:, data:, file:…); others keep their text.
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, href: string) =>
       /^https?:\/\//i.test(href) ? `<a href="${href}" target="_blank" rel="noreferrer">${label}</a>` : label)
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|\s)\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)/g, "<strong>$1</strong>")
+    .replace(/(^|[\s("'\u201c>])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/(^|\s)_([^_\s][^_]*)_([^_\s]|$)/g, "$1<em>$2</em>$3")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>");
   s = s.replace(/\u0000(\d+)\u0000/g, (_m, n: string) => codes[Number(n)]);

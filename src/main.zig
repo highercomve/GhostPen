@@ -67,7 +67,7 @@ const Status = struct {
     hotkeys_unavailable: bool,
 };
 
-pub const Events = service_events.withResearch(research_ui.Progress, research_ui.VideoProgress);
+pub const Events = service_events.withResearch(research_ui.Progress, research_ui.VideoProgress, research_ui.AnswerChunk);
 
 /// The typed emitter for `Events` (any thread).
 pub const events = App.events(Events);
@@ -165,7 +165,8 @@ pub const Commands = struct {
         "research_image_data",       "research_describe_missing", "research_add_url",       "research_add_file",
         "research_grant",            "research_revoke",           "research_models_status", "research_set_vision_profile",
         "research_test_vision",      "research_set_keep_media",   "research_mcp_command",   "research_embedding_status",
-        "research_embed_pending",    "research_add_video",        "research_video_helpers",
+        "research_embed_pending",    "research_add_video",        "research_video_helpers", "research_chat",
+        "research_ask",              "research_delete_answer",
     };
 
     pub fn get_settings(arena: std.mem.Allocator) !Settings {
@@ -406,6 +407,10 @@ pub const Commands = struct {
     pub const research_grant = research_ui.Commands.research_grant;
     pub const research_revoke = research_ui.Commands.research_revoke;
     pub const research_mcp_command = research_ui.Commands.research_mcp_command;
+    pub const research_chat = research_ui.Commands.research_chat;
+    pub const research_ask = research_ui.Commands.research_ask;
+    pub const research_ask_stop = research_ui.Commands.research_ask_stop;
+    pub const research_delete_answer = research_ui.Commands.research_delete_answer;
 
     pub const open_meetings = meetings.Commands.open_meetings;
     pub const meetings_recording_status = captions.Commands.meetings_recording_status;

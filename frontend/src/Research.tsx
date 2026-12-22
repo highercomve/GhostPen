@@ -14,11 +14,12 @@ import {
   cancelVideo, importVideo, reattachVideo, videoJobId, videoNeedsFile, videoRetryable,
   VideoImport, type VideoRequest, type VideoUpdate,
 } from "./ResearchVideo";
+import ResearchChat from "./ResearchChat";
 import ResearchReader, { figureNumber, KINDS, PROVENANCE, shortDate, sourceLabel, timestamp } from "./ResearchReader";
 import ResearchSettings, { activateTab, Card } from "./ResearchSettings";
 import "./Research.css";
 
-type View = "empty" | "new" | "activity" | "search" | "reader" | "settings";
+type View = "ask" | "empty" | "new" | "activity" | "search" | "reader" | "settings";
 type Mode = "google" | "web" | "video";
 type JobStage = "queued" | "choosing" | "reading" | "describing_images" | "saving" | "embedding" | "ready" | "keyword_only" | "failed";
 interface Job {
@@ -42,7 +43,7 @@ const MODES: { id: Mode; label: string; hint: string; icon: IconName }[] = [
   { id: "web", label: "Web page", hint: "Capture a public page with citations to individual sections.", icon: "link" },
   { id: "video", label: "Video", hint: "Import a video or subtitles to search by timestamp.", icon: "video" },
 ];
-const BACK_TO: Partial<Record<View, string>> = { activity: "Activity" };
+const BACK_TO: Partial<Record<View, string>> = { activity: "Activity", ask: "Ask" };
 const JOB_STAGES: Record<JobStage, string> = {
   queued: "Queued", choosing: "Choosing file", reading: "Capturing", describing_images: "Describing images", saving: "Saving", embedding: "Waiting for embeddings",
   ready: "Ready", keyword_only: "Keyword only", failed: "Capture failed",
@@ -412,6 +413,7 @@ export default function Research() {
         <button className="mt-icon-btn" aria-label="New collection" title="New collection" onClick={() => openNew("google", true)}>＋</button></div>
       <nav className="mt-list" aria-label="Research navigation">
         {libraryButton("Search", "search", "search", hasSources)}
+        {libraryButton("Ask", "ask", "chat", hasSources)}
         {libraryButton("Activity", "activity", "concise", hasSources || jobs.length > 0, pending)}
         {usedCollections.length > 1 && <div className="settings-nav-group">Collections</div>}
         {usedCollections.length > 1 && usedCollections.map(({ id, name, sources: count }) => <button type="button"
@@ -609,10 +611,11 @@ export default function Research() {
           </li>)}
         </ol>
       </div></section>}
+      {view === "ask" && <ResearchChat source={null} copy={copy} error={setError} open={(id) => void openEvidence(id, "ask")} />}
       {view === "reader" && (!evidence ? <section className="research-pane"><p className="mt-empty" role="status">
         {reading ? "Loading source…" : "This passage is unavailable."}</p></section>
         : <ResearchReader evidence={evidence} source={readSource} copy={copy} launch={launch}
-          select={(id) => void selectPassage(id)} describing={describing} describe={() => void describeMissing(evidence.citation.source_id)}
+          select={(id) => void selectPassage(id)} describing={describing} describe={() => void describeMissing(evidence.citation.source_id)} error={setError}
           back={returnTo.current !== "empty" && <button className="mt-link research-back" onClick={() => go(returnTo.current)}>‹ {BACK_TO[returnTo.current] ?? "Search results"}</button>} />)}
       {view === "settings" && <ResearchSettings collections={collections} copy={copy} error={setError}
         embeddings={embeddings} indexButton={currentIndex ? indexButton : <button className="btn small" disabled={!embeddings}

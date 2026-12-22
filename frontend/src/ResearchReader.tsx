@@ -3,6 +3,7 @@ import {
   researchImageData,
   type ResearchBlock, type ResearchEvidence, type ResearchKind, type ResearchProvenance, type ResearchSource,
 } from "./api";
+import ResearchChat from "./ResearchChat";
 import { frameFile } from "./ResearchVideo";
 
 export const KINDS: Record<ResearchKind, string> = {
@@ -106,7 +107,7 @@ function speakerShares(blocks: ResearchBlock[]) {
 }
 
 /** A whole saved source, with the opened passage marked and ready to cite. */
-export default function ResearchReader({ evidence, source, back, copy, launch, select, describing, describe }: {
+export default function ResearchReader({ evidence, source, back, copy, launch, select, describing, describe, error }: {
   evidence: ResearchEvidence;
   source?: ResearchSource;
   back: ReactNode;
@@ -115,11 +116,14 @@ export default function ResearchReader({ evidence, source, back, copy, launch, s
   select: (id: number) => void;
   describing: boolean;
   describe: () => void;
+  error: (message: string) => void;
 }) {
   const c = evidence.citation;
-  const [tab, setTab] = useState<"all" | "text" | "pictures">("all");
+  const [tab, setTab] = useState<"all" | "text" | "pictures" | "chat">("all");
   const [find, setFind] = useState("");
   const [at, setAt] = useState(-1);
+  /** A passage the chat cited, to bring into view once the text is back. */
+  const goTo = useRef<number | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const findBox = useRef<HTMLInputElement>(null);
 
@@ -128,7 +132,7 @@ export default function ResearchReader({ evidence, source, back, copy, launch, s
   const timed = source?.video ?? blocks.some(({ kind }) => TIMED.includes(kind));
   const shares = useMemo(() => speakerShares(blocks), [blocks]);
   const pictures = blocks.filter(({ kind }) => PICTURES.includes(kind)).length;
-  const shown = blocks.filter(({ kind }) => tab === "all" || PICTURES.includes(kind) === (tab === "pictures"));
+  const shown = blocks.filter(({ kind }) => tab === "all" || tab === "chat" || PICTURES.includes(kind) === (tab === "pictures"));
   const wanted = find.trim().toLowerCase();
   const matches = wanted ? shown.filter(({ text }) => text.toLowerCase().includes(wanted)) : [];
   const length = Math.max(0, ...blocks.map(({ start_ms, end_ms }) => end_ms ?? start_ms ?? 0));
@@ -138,6 +142,11 @@ export default function ResearchReader({ evidence, source, back, copy, launch, s
   }
   // The whole source is on the page: bring the passage it was opened at into view, once.
   useEffect(() => { if (evidence.before.length > 0) reveal(c.evidence_id); }, []);
+  useEffect(() => {
+    if (tab === "chat" || goTo.current !== c.evidence_id) return;
+    goTo.current = null;
+    reveal(c.evidence_id);
+  }, [evidence, tab]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
@@ -253,16 +262,19 @@ export default function ResearchReader({ evidence, source, back, copy, launch, s
           .filter(([id, , count]) => id === "all" || (count > 0 && count < blocks.length))
           .map(([id, label, count]) => <button key={id} aria-pressed={tab === id} className={tab === id ? "active" : ""}
             onClick={() => { setTab(id); setAt(-1); }}>{label} <span className="research-count">{count}</span></button>)}
+        <button aria-pressed={tab === "chat"} className={tab === "chat" ? "active" : ""} onClick={() => setTab("chat")}>Chat</button>
       </div>
-      <div className="mt-find">
+      {tab !== "chat" && <div className="mt-find">
         <input ref={findBox} type="search" placeholder="Find (Ctrl+F)" aria-label="Find in this source" value={find}
           onChange={(event) => { setFind(event.target.value); setAt(-1); }}
           onKeyDown={(event) => { if (event.key === "Enter") nextMatch(event.shiftKey ? -1 : 1); }} />
         {wanted && <span className="mt-find-count" role="status">{at >= 0 ? `${at + 1}/` : ""}{matches.length}</span>}
-      </div>
+      </div>}
     </div>
-    <div className={`mt-lines${timed ? "" : " research-page"}`} ref={list}>
+    {tab === "chat" ? <ResearchChat source={c.source_id} video={timed} copy={copy} error={error}
+      open={(id) => { goTo.current = id; setTab("all"); select(id); }} />
+    : <div className={`mt-lines${timed ? "" : " research-page"}`} ref={list}>
       {timed ? shown.map(line) : <article className="research-paper">{shown.map(line)}</article>}
-    </div>
+    </div>}
   </>;
 }
