@@ -46,4 +46,5 @@ test {
     _ = @import("research_vectors.zig");
     _ = @import("research_search.zig");
     _ = @import("research_store.zig");
+    _ = @import("research_embed.zig");
 }
