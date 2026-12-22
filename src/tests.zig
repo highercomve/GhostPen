@@ -47,6 +47,8 @@ test {
     _ = @import("research_search.zig");
     _ = @import("research_store.zig");
     _ = @import("research_capture.zig");
+    _ = @import("research_mcp_tools.zig");
+    _ = @import("research_mcp.zig");
     _ = @import("research_embed.zig");
     _ = @import("research_vision.zig");
     _ = @import("research_images.zig");
@@ -58,4 +60,5 @@ test {
     _ = @import("research_video_pipeline.zig");
     _ = @import("research_video.zig");
     _ = @import("research_video_test.zig");
+    _ = @import("research_cli.zig");
 }
