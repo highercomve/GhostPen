@@ -10,29 +10,23 @@
 //! plus the page's title.
 
 const std = @import("std");
+const document = @import("web_document.zig");
+pub const Image = document.Image;
+pub const Page = document.Page;
+pub const extract = document.extract;
+pub const extractAt = document.extractAt;
+pub const imageData = document.imageData;
+pub const collapseAlt = document.collapseAlt;
+pub const max_image_bytes = document.max_image_bytes;
 
 /// Ten seconds for a page: articles are small, and waiting is the worst
 /// part of a failed read.
 const fetch_timeout_ms = 10_000;
-/// The document text cap fed to the model (about 30k tokens).
-const max_text_bytes = 120_000;
 /// The HTML read from the site: beyond it the page is cut (articles are far
 /// smaller; this bounds a hostile or endless response).
 const max_html_bytes = 8 * 1024 * 1024;
-/// The title kept from `<title>` (an unclosed one would swallow the page).
-const max_title_bytes = 300;
 /// Redirects followed by hand (each target checked, see `allowedRedirect`).
 const max_redirects = 5;
-
-pub const Page = struct {
-    title: []const u8,
-    text: []const u8,
-
-    /// The document as one prompt block: the title first, then the body.
-    pub fn prompt(self: Page, arena: std.mem.Allocator) ![]const u8 {
-        return std.fmt.allocPrint(arena, "Document: {s}\n\n{s}", .{ self.title, self.text });
-    }
-};
 
 /// The summary's depth: the picker in the summary window.
 pub const Level = enum { brief, standard, detailed };
@@ -102,6 +96,14 @@ pub const Error = error{AiFailed} || std.mem.Allocator.Error;
 /// Fetch `url` (HTTP or HTTPS) and extract the document; `diag` carries a
 /// user-facing phrase on failure.
 pub fn read(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []const u8, diag: *Diag) Error!Page {
+    return readPage(io, gpa, arena, url, diag, false);
+}
+
+pub fn readPublic(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []const u8, diag: *Diag) Error!Page {
+    return readPage(io, gpa, arena, url, diag, true);
+}
+
+fn readPage(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []const u8, diag: *Diag, public_only: bool) Error!Page {
     if (std.mem.startsWith(u8, url, "//")) {
         return diagFail(arena, diag, "Links need a scheme (https://...).", .{});
     }
@@ -111,7 +113,8 @@ pub fn read(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: [
 
     var html_buf: std.Io.Writer.Allocating = .init(gpa);
     defer html_buf.deinit();
-    const status = try fetch(io, gpa, arena, url, &html_buf.writer, diag);
+    const response = try fetch(io, gpa, arena, .{ .url = url, .sink = &html_buf.writer, .options = .{ .public_only = public_only } }, diag);
+    const status = response.status;
     switch (status) {
         .ok, .moved_permanently, .found, .multiple_choice => {},
         .not_found => return diagFail(arena, diag, "The page doesn't exist (404): is the link right?", .{}),
@@ -121,7 +124,7 @@ pub fn read(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: [
     }
     const html = html_buf.written();
     if (html.len == 0) return diagFail(arena, diag, "The site answered with an empty page.", .{});
-    return extract(arena, html) catch return diagFail(arena, diag, "Could not read the page's text.", .{});
+    return extractAt(arena, html, response.url) catch return diagFail(arena, diag, "Could not read the page's text.", .{});
 }
 
 fn diagFail(arena: std.mem.Allocator, diag: *Diag, comptime fmt: []const u8, args: anytype) Error {
@@ -144,12 +147,7 @@ pub fn readPath(io: std.Io, arena: std.mem.Allocator, home: ?[]const u8, raw: []
     }
     if (path.len == 0) return diagFail(arena, diag, "No file path to summarize.", .{});
 
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return diagFail(arena, diag, "That file doesn't exist on this machine: check the path.", .{}),
-        error.AccessDenied => return diagFail(arena, diag, "That file can't be read (permission denied).", .{}),
-        error.IsDir => return diagFail(arena, diag, "That path is a folder, not a file.", .{}),
-        else => return diagFail(arena, diag, "That file can't be read ({s}).", .{@errorName(err)}),
-    };
+    const file = try openDocument(io, arena, path, diag);
     defer file.close(io);
 
     var read_buf: std.Io.Writer.Allocating = .init(arena);
@@ -163,12 +161,39 @@ pub fn readPath(io: std.Io, arena: std.mem.Allocator, home: ?[]const u8, raw: []
     const body = read_buf.written();
     if (body.len == 0) return diagFail(arena, diag, "That file is empty.", .{});
 
+    return localDocument(io, arena, path, body, diag);
+}
+
+fn openDocument(io: std.Io, arena: std.mem.Allocator, path: []const u8, diag: *Diag) Error!std.Io.File {
+    // Check before opening so a named pipe cannot block waiting for a writer.
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| {
+        if (stat.kind != .file)
+            return diagFail(arena, diag, "Choose a regular file.", .{});
+    } else |_| {}
+
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return diagFail(arena, diag, "That file doesn't exist on this machine: check the path.", .{}),
+        error.AccessDenied => return diagFail(arena, diag, "That file can't be read (permission denied).", .{}),
+        error.IsDir => return diagFail(arena, diag, "That path is a folder, not a file.", .{}),
+        else => return diagFail(arena, diag, "That file can't be read ({s}).", .{@errorName(err)}),
+    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch
+        return diagFail(arena, diag, "Could not check the file type.", .{});
+    if (stat.kind != .file) return diagFail(arena, diag, "Choose a regular file.", .{});
+
+    return file;
+}
+
+fn localDocument(io: std.Io, arena: std.mem.Allocator, path: []const u8, body: []const u8, diag: *Diag) Error!Page {
     // An HTML file (a saved page) shapes down like one from the network.
     const name = std.fs.path.basename(path);
     if (std.ascii.endsWithIgnoreCase(name, ".html") or std.ascii.endsWithIgnoreCase(name, ".htm") or
         std.ascii.endsWithIgnoreCase(name, ".xhtml"))
     {
-        return extract(arena, body) catch return diagFail(arena, diag, "Could not read the page's text.", .{});
+        const absolute = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return extract(arena, body);
+        const uri: std.Uri = .{ .scheme = "file", .host = .{ .raw = "" }, .path = .{ .raw = absolute } };
+        return extractAt(arena, body, try std.fmt.allocPrint(arena, "{f}", .{uri})) catch return diagFail(arena, diag, "Could not read the page's text.", .{});
     }
     if (std.mem.indexOfScalar(u8, body[0..@min(body.len, 8192)], 0) != null) {
         return diagFail(arena, diag, "That file looks binary: summaries read text documents (Markdown, code, logs).", .{});
@@ -188,12 +213,7 @@ pub fn readPath(io: std.Io, arena: std.mem.Allocator, home: ?[]const u8, raw: []
     }
 
     // Capped like a page, cut at a line's end.
-    var text = std.mem.trim(u8, body, "\n \t\r");
-    if (text.len > max_text_bytes) {
-        const head = text[0..max_text_bytes];
-        text = if (std.mem.lastIndexOfScalar(u8, head, '\n')) |cut| head[0..cut] else head;
-        text = std.mem.trim(u8, text, "\n ");
-    }
+    const text = document.capText(std.mem.trim(u8, body, "\n \t\r"));
     return .{ .title = title, .text = text };
 }
 
@@ -203,9 +223,41 @@ const Timeout = struct {
     }
 };
 
-fn fetch(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []const u8, sink: *std.Io.Writer, diag: *Diag) Error!std.http.Status {
+const FetchOptions = struct {
+    public_only: bool = false,
+    image: bool = false,
+    limit: usize = max_html_bytes,
+    timeout_ms: u32 = fetch_timeout_ms,
+    test_loopback_first_hop: bool = false,
+};
+
+pub const Response = struct { status: std.http.Status, url: []const u8, mime: []const u8 };
+
+/// One image to fetch: its public address, where its bytes go, and the
+/// most bytes and time it gets.
+pub const ImageRequest = struct {
+    url: []const u8,
+    sink: *std.Io.Writer,
+    limit: usize,
+    timeout_ms: u32,
+};
+
+pub fn fetchImage(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, request: ImageRequest, diag: *Diag) Error!Response {
+    return fetch(io, gpa, arena, .{ .url = request.url, .sink = request.sink, .options = .{ .public_only = true, .image = true, .limit = request.limit, .timeout_ms = request.timeout_ms } }, diag);
+}
+
+const FetchTarget = struct {
+    url: []const u8,
+    sink: *std.Io.Writer,
+    options: FetchOptions,
+};
+
+fn fetch(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, target: FetchTarget, diag: *Diag) Error!Response {
+    const url = target.url;
+    const sink = target.sink;
+    const options = target.options;
     const Fetch = struct {
-        fn run(i: std.Io, alloc: std.mem.Allocator, u: []const u8, w: *std.Io.Writer) anyerror!std.http.Status {
+        fn run(i: std.Io, alloc: std.mem.Allocator, a: std.mem.Allocator, u: []const u8, w: *std.Io.Writer, opts: FetchOptions) anyerror!Response {
             var client: std.http.Client = .{ .allocator = alloc, .io = i };
             defer client.deinit();
             // Redirect targets live here (each resolved against the last).
@@ -214,10 +266,15 @@ fn fetch(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []co
             var uri = try std.Uri.parse(u);
             var hops: u32 = 0;
             while (true) : (hops += 1) {
+                const connection = if (opts.public_only and !(@import("builtin").is_test and opts.test_loopback_first_hop and hops == 0))
+                    try connectPublic(&client, uri, if (hops == 0) error.PrivateAddress else error.RedirectToPrivateAddress)
+                else
+                    null;
                 var req = try client.request(.GET, uri, .{
                     // Followed below: a page must not bounce the request to
                     // this machine or the local network.
                     .redirect_behavior = .unhandled,
+                    .connection = connection,
                     .keep_alive = false,
                     .headers = .{
                         .accept_encoding = .{ .override = "identity" },
@@ -229,23 +286,23 @@ fn fetch(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []co
                 var response = try req.receiveHead(&.{});
                 if (response.head.status.class() == .redirect) {
                     if (hops >= max_redirects) return error.TooManyHttpRedirects;
-                    const loc = response.head.location orelse return error.HttpRedirectLocationMissing;
-                    if (loc.len > aux.len) return error.HttpRedirectLocationOversize;
-                    @memcpy(aux[0..loc.len], loc);
-                    uri = uri.resolveInPlace(loc.len, &aux) catch return error.HttpRedirectLocationInvalid;
-                    if (!try allowedRedirect(i, uri)) return error.RedirectToPrivateAddress;
+                    uri = try followRedirect(i, uri, response.head.location, &aux, opts.public_only);
                     continue;
                 }
-                return readBody(alloc, &response, w);
+                const status = response.head.status;
+                const mime = try a.dupe(u8, response.head.content_type orelse "");
+                const final_url = try std.fmt.allocPrint(a, "{f}", .{uri});
+                if (!opts.image or status == .ok) try readBody(alloc, &response, w, opts.limit);
+                return .{ .status = status, .url = final_url, .mime = mime };
             }
         }
     };
-    const Outcome = union(enum) { done: anyerror!std.http.Status, timeout: void };
+    const Outcome = union(enum) { done: anyerror!Response, timeout: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
-    sel.concurrent(.done, Fetch.run, .{ io, gpa, url, sink }) catch return diagFail(arena, diag, "Could not start the request.", .{});
+    sel.concurrent(.done, Fetch.run, .{ io, gpa, arena, url, sink, options }) catch return diagFail(arena, diag, "Could not start the request.", .{});
     // The fetch points into this frame: never return while it may still run.
-    sel.concurrent(.timeout, Timeout.sleep, .{ io, fetch_timeout_ms }) catch {
+    sel.concurrent(.timeout, Timeout.sleep, .{ io, options.timeout_ms }) catch {
         sel.cancelDiscard();
         return diagFail(arena, diag, "Could not start the request.", .{});
     };
@@ -255,21 +312,40 @@ fn fetch(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, url: []co
     };
     sel.cancelDiscard();
     return switch (first) {
-        .timeout => diagFail(arena, diag, "The page took too long (10 s): is the site reachable?", .{}),
-        .done => |r| r catch |err| switch (err) {
-            error.ConnectionRefused, error.UnknownHostName, error.NetworkUnreachable, error.HostUnreachable, error.ConnectionResetByPeer, error.ConnectionTimedOut => diagFail(arena, diag, "Could not connect to the site.", .{}),
-            error.UnsupportedUriScheme, error.UriMissingHost, error.InvalidFormat, error.UnexpectedCharacter, error.InvalidPort => diagFail(arena, diag, "The link is not valid.", .{}),
-            error.RedirectToPrivateAddress => diagFail(arena, diag, "The site redirected to a local or private address: not followed.", .{}),
-            error.TooManyHttpRedirects => diagFail(arena, diag, "The site redirected too many times.", .{}),
-            error.OutOfMemory => error.OutOfMemory,
-            else => diagFail(arena, diag, "The request failed ({s}).", .{@errorName(err)}),
-        },
+        .timeout => if (options.image)
+            diagFail(arena, diag, "The image request timed out.", .{})
+        else
+            diagFail(arena, diag, "The page took too long (10 s): is the site reachable?", .{}),
+        .done => |result| result catch |err| fetchError(arena, diag, options.image, err),
+    };
+}
+
+fn followRedirect(io: std.Io, uri: std.Uri, location: ?[]const u8, aux: *[]u8, public_only: bool) !std.Uri {
+    const loc = location orelse return error.HttpRedirectLocationMissing;
+    if (loc.len > aux.*.len) return error.HttpRedirectLocationOversize;
+    @memcpy(aux.*[0..loc.len], loc);
+    const target = uri.resolveInPlace(loc.len, aux) catch return error.HttpRedirectLocationInvalid;
+    if (!public_only and !try allowedRedirect(io, target)) return error.RedirectToPrivateAddress;
+    return target;
+}
+
+fn fetchError(arena: std.mem.Allocator, diag: *Diag, image: bool, err: anyerror) Error {
+    return switch (err) {
+        error.ConnectionRefused, error.UnknownHostName, error.NetworkUnreachable, error.HostUnreachable, error.ConnectionResetByPeer, error.ConnectionTimedOut => diagFail(arena, diag, "Could not connect to the site.", .{}),
+        error.UnsupportedUriScheme, error.UriMissingHost, error.InvalidFormat, error.UnexpectedCharacter, error.InvalidPort => diagFail(arena, diag, "The link is not valid.", .{}),
+        error.PrivateAddress => if (image)
+            diagFail(arena, diag, "The image address is local, private, or invalid.", .{})
+        else
+            diagFail(arena, diag, "That link points at this machine or a private network (or doesn't resolve): Research reads public pages only.", .{}),
+        error.RedirectToPrivateAddress => diagFail(arena, diag, "The site redirected to a local or private address: not followed.", .{}),
+        error.TooManyHttpRedirects => diagFail(arena, diag, "The site redirected too many times.", .{}),
+        error.OutOfMemory => error.OutOfMemory,
+        else => diagFail(arena, diag, "The request failed ({s}).", .{@errorName(err)}),
     };
 }
 
 /// The response body into `w`, decompressed, cut at `max_html_bytes`.
-fn readBody(alloc: std.mem.Allocator, response: *std.http.Client.Response, w: *std.Io.Writer) anyerror!std.http.Status {
-    const status = response.head.status;
+fn readBody(alloc: std.mem.Allocator, response: *std.http.Client.Response, w: *std.Io.Writer, limit: usize) anyerror!void {
     const window: usize = switch (response.head.content_encoding) {
         .identity => 0,
         .zstd => std.compress.zstd.default_window_len,
@@ -281,7 +357,7 @@ fn readBody(alloc: std.mem.Allocator, response: *std.http.Client.Response, w: *s
     var transfer_buf: [64]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
-    var left: usize = max_html_bytes;
+    var left = limit;
     while (left > 0) {
         const n = reader.stream(w, .limited(left)) catch |err| switch (err) {
             error.EndOfStream => break,
@@ -291,36 +367,82 @@ fn readBody(alloc: std.mem.Allocator, response: *std.http.Client.Response, w: *s
         left -= n;
     }
     // Past the cap the rest is dropped: what was read still extracts.
-    return status;
 }
 
 /// A redirect target may not be this machine or a private network (the
-/// first URL is the user's choice; where a site sends it is not). Names are
-/// resolved and every address checked. (A name that resolves differently
-/// at the connect is not caught; this stops the plain cases.)
+/// first URL is the user's choice; where a site sends it is not).
 fn allowedRedirect(io: std.Io, uri: std.Uri) !bool {
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    return publicUri(io, uri);
+}
+
+/// Whether `url` points at the public internet: false for this machine, a
+/// private network, or a link that doesn't parse or resolve. For callers
+/// that refuse local addresses on the first hop too (Research captures).
+pub fn publicUrl(io: std.Io, url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    return publicUri(io, uri) catch false;
+}
+
+fn publicUri(io: std.Io, uri: std.Uri) !bool {
+    return (try publicAddress(io, uri)) != null;
+}
+
+/// Resolve once, rejecting mixed public/private replies.
+fn publicAddress(io: std.Io, uri: std.Uri) !?std.Io.net.IpAddress {
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = try uri.getHost(&host_buf);
     const name = std.mem.trim(u8, host.bytes, "[]");
-    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost")) return false;
-    if (std.Io.net.IpAddress.parse(name, 0)) |addr| return !isPrivate(addr) else |_| {}
-    // Not a literal: no ':' belongs in a name (a scoped IPv6 literal lands here).
-    if (std.mem.indexOfScalar(u8, name, ':') != null) return false;
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost")) return null;
+    if (std.Io.net.IpAddress.parse(name, 0)) |addr| return if (isPrivate(addr)) null else addr else |_| {}
+    if (std.mem.indexOfScalar(u8, name, ':') != null) return null;
     var results_buf: [32]std.Io.net.HostName.LookupResult = undefined;
     var results: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results_buf);
     try host.lookup(io, &results, .{ .port = 0 });
-    var any = false;
+    var first: ?std.Io.net.IpAddress = null;
     while (results.getOne(io)) |r| switch (r) {
-        .address => |a| {
-            if (isPrivate(a)) return false;
-            any = true;
+        .address => |addr| {
+            if (isPrivate(addr)) return null;
+            if (first == null) first = addr;
         },
         .canonical_name => {},
     } else |err| switch (err) {
         error.Closed => {},
         error.Canceled => |e| return e,
     }
-    return any;
+    return first;
+}
+
+fn connectPublic(client: *std.http.Client, uri: std.Uri, denied: anyerror) !*std.http.Client.Connection {
+    if (uri.user != null or uri.password != null) return denied;
+    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if (!tls and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) return denied;
+    const addr = (publicAddress(client.io, uri) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return denied,
+    }) orelse return denied;
+    var address_buf: [80]u8 = undefined;
+    const formatted = try std.fmt.bufPrint(&address_buf, "{f}", .{addr});
+    const name = switch (addr) {
+        .ip4 => formatted[0 .. formatted.len - ":0".len],
+        .ip6 => formatted[1 .. formatted.len - "]:0".len],
+    };
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try uri.getHost(&host_buf);
+    // The numeric destination cannot rebind. The original host is used for
+    // TLS verification and the request URI supplies the HTTP Host header.
+    if (tls and client.now == null) {
+        const now = std.Io.Clock.real.now(client.io);
+        try client.ca_bundle.rescan(client.allocator, client.io, now);
+        client.now = now;
+    }
+    return client.connectTcpOptions(.{
+        .host = .{ .bytes = name },
+        .port = uri.port orelse if (tls) @as(u16, 443) else 80,
+        .protocol = if (tls) .tls else .plain,
+        .proxied_host = host,
+    });
 }
 
 /// Loopback, unspecified, private (RFC 1918, ULA), CGNAT and link-local.
@@ -345,327 +467,6 @@ fn privateIp4(b: [4]u8) bool {
         (b[0] == 100 and (b[1] & 0xc0) == 64);
 }
 
-// ---- the HTML-to-text extraction --------------------------------------------------------
-
-/// The tags whose whole region is skipped (from `<tag` to the matching
-/// `</tag`): active content, embeds and the page's chrome. (Not the head:
-/// its walk is harmless and <title> is in it; not the header: articles put
-/// their h1 there. Void elements — input, source, embed, img, meta — have
-/// no close tag and must never be here.)
-const skip_tags = [_][]const u8{ "script", "style", "svg", "template", "noscript", "iframe", "object", "form", "select", "option", "textarea", "button", "label", "video", "audio", "picture", "nav", "footer", "aside" };
-/// The tags that end a paragraph (their closing tag emits a blank line).
-const para_tags = [_][]const u8{ "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "table", "dd", "dt", "dl", "blockquote", "section", "article", "figure", "figcaption", "main", "pre", "details", "summary", "hr" };
-/// Which tags emit which separators, on which side.
-const Kind = enum { none, inline_sep, soft, para };
-const Sides = struct { open: Kind = .none, close: Kind = .none };
-
-fn sidesFor(name: []const u8) Sides {
-    // void elements open on their own; the rest break when they close.
-    if (std.mem.eql(u8, name, "br")) return .{ .open = .soft };
-    if (std.mem.eql(u8, name, "tr")) return .{ .close = .soft };
-    if (name.len == 2 and name[0] == 'h' and name[1] >= '1' and name[1] <= '6') return .{ .close = .para };
-    for (para_tags) |t| {
-        if (std.mem.eql(u8, t, name)) return .{ .close = .para };
-    }
-    return .{ .open = .inline_sep, .close = .inline_sep };
-}
-
-fn inList(comptime list: []const []const u8, name: []const u8) bool {
-    inline for (list) |t| {
-        if (std.mem.eql(u8, t, name)) return true;
-    }
-    return false;
-}
-
-/// Text runs hold no '<', so this sentinel is free to direct whitespace.
-const sep: u8 = 0;
-
-/// The document: the page's title (or a stand-in) and the body text.
-pub fn extract(arena: std.mem.Allocator, html: []const u8) !Page {
-    var body = std.Io.Writer.Allocating.init(arena);
-    var title = std.Io.Writer.Allocating.init(arena);
-
-    var i: usize = 0;
-    var in_title = false;
-    while (i < html.len) {
-        const c = html[i];
-        if (c != '<') {
-            // A text run: entities decoded on the way into its buffer.
-            const run_end = std.mem.indexOfScalarPos(u8, html, i, '<') orelse html.len;
-            const run = html[i..run_end];
-            if (in_title) {
-                // An unclosed <title> runs to the end: keep its start only.
-                const room = max_title_bytes -| title.written().len;
-                if (room > 0) _ = try decode(run[0..@min(run.len, room)], &title.writer);
-            } else if (!isBlank(run)) {
-                _ = try decode(run, &body.writer);
-            }
-            i = run_end;
-            continue;
-        }
-        if (std.mem.startsWith(u8, html[i..], "<!--")) {
-            i = if (std.mem.indexOfPos(u8, html, i + 4, "-->")) |e| e + 3 else break;
-            continue;
-        }
-        if (std.mem.startsWith(u8, html[i..], "<!")) {
-            i = if (std.mem.indexOfScalarPos(u8, html, i, '>')) |e| e + 1 else break;
-            continue;
-        }
-        // The tag's name.
-        var j = i + 1;
-        if (j < html.len and html[j] == '/') j += 1;
-        const name_start = j;
-        while (j < html.len and std.ascii.isAlphanumeric(html[j])) : (j += 1) {}
-        const name = html[name_start..j];
-        if (name.len == 0) {
-            // A stray '<' in text.
-            (if (in_title) &title.writer else &body.writer).writeByte('<') catch return error.OutOfMemory;
-            i += 1;
-            continue;
-        }
-        const closing = i + 1 < html.len and html[i + 1] == '/';
-        // Skipped regions: to the matching close (the literal; script bodies
-        // contain '>' freely, so searching for it would not do).
-        if (!closing and inList(&skip_tags, name)) {
-            var close_buf: [32]u8 = undefined;
-            const close = std.fmt.bufPrint(&close_buf, "</{s}", .{name}) catch {
-                i = html.len;
-                continue;
-            };
-            i = findClose(html, j, close) orelse html.len;
-            continue;
-        }
-        const tag_end = std.mem.indexOfScalarPos(u8, html, j, '>') orelse break;
-        if (std.mem.eql(u8, name, "title")) {
-            in_title = !closing;
-            i = tag_end + 1;
-            continue;
-        }
-        const sides = sidesFor(name);
-        const kind: Kind = if (closing) sides.close else sides.open;
-        switch (kind) {
-            .none => {},
-            .inline_sep => body.writer.writeByte(sep) catch return error.OutOfMemory,
-            .soft, .para => {
-                body.writer.writeByte('\n') catch return error.OutOfMemory;
-                if (kind == .para) body.writer.writeByte('\n') catch return error.OutOfMemory;
-            },
-        }
-        i = tag_end + 1;
-    }
-
-    // Collapse: words one space apart, paragraphs each their line, extra
-    // gaps capped at one blank line.
-    var final = std.Io.Writer.Allocating.init(arena);
-    var blanks: usize = 0;
-    var line: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, body.written(), '\n');
-    while (lines.next()) |line_raw| {
-        line.clearRetainingCapacity();
-        var words = false;
-        var words_it = std.mem.tokenizeAny(u8, line_raw, " \t\r\x0b\x0c" ++ [_]u8{sep});
-        while (words_it.next()) |word| {
-            if (words) line.append(arena, ' ') catch return error.OutOfMemory;
-            line.appendSlice(arena, word) catch return error.OutOfMemory;
-            words = true;
-        }
-        if (line.items.len == 0) {
-            if (final.written().len > 0) blanks += 1;
-            continue;
-        }
-        for (0..@min(blanks + 1, 2)) |_| final.writer.writeByte('\n') catch return error.OutOfMemory;
-        blanks = 0;
-        final.writer.writeAll(line.items) catch return error.OutOfMemory;
-    }
-    var text = std.mem.trim(u8, final.written(), "\n ");
-    if (text.len > max_text_bytes) {
-        const head = text[0..max_text_bytes];
-        text = if (std.mem.lastIndexOfScalar(u8, head, '\n')) |cut| head[0..cut] else head;
-        text = std.mem.trim(u8, text, "\n ");
-    }
-
-    const title_raw = std.mem.trim(u8, title.written(), " \t\r\n");
-    const final_title: []const u8 = blk: {
-        if (title_raw.len > 0) break :blk title_raw;
-        if (text.len > 0) {
-            if (firstHost(arena, text)) |h| break :blk h;
-        }
-        break :blk "The page";
-    };
-    return .{ .title = final_title, .text = text };
-}
-
-fn isBlank(run: []const u8) bool {
-    for (run) |c| switch (c) {
-        ' ', '\t', '\r', '\n', 0xa0 => {},
-        else => return false,
-    };
-    return true;
-}
-
-/// The first http(s)://... host in the text: a title fallback that still
-/// points somewhere.
-fn firstHost(arena: std.mem.Allocator, text: []const u8) ?[]const u8 {
-    const at = std.mem.indexOf(u8, text, "://") orelse return null;
-    const start = if (at < 8) 0 else std.mem.lastIndexOfAny(u8, text[0..at], " \n\t") orelse 0;
-    var end: usize = @min(at + 4, text.len);
-    while (end < text.len and text[end] != ' ' and text[end] != '\n' and text[end] != '\t') : (end += 1) {}
-    const full = text[start..end];
-    const host = if (std.mem.indexOf(u8, full, "//")) |s| full[@min(s + 2, full.len)..] else full;
-    const cut = std.mem.indexOfScalar(u8, host, '/') orelse host.len;
-    return arena.dupe(u8, host[0..cut]) catch null;
-}
-
-/// Case-insensitive search for a `</script`-style close, from `from`.
-fn findClose(html: []const u8, from: usize, close: []const u8) ?usize {
-    var i = from;
-    while (i + close.len <= html.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(html[i .. i + close.len], close)) return i;
-    }
-    return null;
-}
-
-/// A text run with its entities decoded straight into `w`; returns how
-/// many entities were decoded (0: nothing to do).
-fn decode(run: []const u8, w: *std.Io.Writer) !usize {
-    var wrote: usize = 0;
-    var i: usize = 0;
-    while (i < run.len) {
-        const amp = std.mem.indexOfScalarPos(u8, run, i, '&') orelse {
-            w.writeAll(run[i..]) catch return error.OutOfMemory;
-            break;
-        };
-        w.writeAll(run[i..amp]) catch return error.OutOfMemory;
-        i = amp + 1;
-        const semi = std.mem.indexOfScalarPos(u8, run, i, ';') orelse {
-            w.writeByte('&') catch return error.OutOfMemory;
-            continue;
-        };
-        if (semi == i or semi > i + 12) {
-            // Not entity-shaped: the '&' is literal text.
-            w.writeByte('&') catch return error.OutOfMemory;
-            continue;
-        }
-        const name = run[i..semi];
-        const numeric = name.len > 1 and name[0] == '#';
-        if (!numeric and entityValue(name) == null) {
-            // Unknown entity: the '&' is literal; what follows reads on as
-            // ordinary text (the same bytes, but no later entity hides
-            // inside an unknown one).
-            w.writeByte('&') catch return error.OutOfMemory;
-            continue;
-        }
-        if (numeric) {
-            const codepoint: u21 = blk: {
-                if (name.len > 2 and (name[1] == 'x' or name[1] == 'X')) {
-                    break :blk std.fmt.parseInt(u21, name[2..], 16) catch 0;
-                }
-                break :blk std.fmt.parseInt(u21, name[1..], 10) catch 0;
-            };
-            if (codepoint != 0) {
-                var utf8_buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(codepoint, &utf8_buf) catch {
-                    w.writeByte('&') catch return error.OutOfMemory;
-                    continue;
-                };
-                w.writeAll(utf8_buf[0..n]) catch return error.OutOfMemory;
-                wrote += 1;
-                i = semi + 1;
-                continue;
-            }
-        } else {
-            // A named entity in the table.
-            w.writeAll(entityValue(name) orelse "") catch return error.OutOfMemory;
-            wrote += 1;
-            i = semi + 1;
-            continue;
-        }
-        // A numeric escape we couldn't decode: literal '&'.
-        w.writeByte('&') catch return error.OutOfMemory;
-    }
-    return wrote;
-}
-
-const entity_pairs = [_]struct { n: []const u8, v: []const u8 }{
-    .{ .n = "amp", .v = "&" },
-    .{ .n = "lt", .v = "<" },
-    .{ .n = "gt", .v = ">" },
-    .{ .n = "quot", .v = "\"" },
-    .{ .n = "apos", .v = "'" },
-    .{ .n = "nbsp", .v = " " },
-    .{ .n = "ndash", .v = "\u{2013}" },
-    .{ .n = "mdash", .v = "\u{2014}" },
-    .{ .n = "hellip", .v = "\u{2026}" },
-    .{ .n = "rsquo", .v = "\u{2019}" },
-    .{ .n = "lsquo", .v = "\u{2018}" },
-    .{ .n = "ldquo", .v = "\u{201c}" },
-    .{ .n = "rdquo", .v = "\u{201d}" },
-    .{ .n = "copy", .v = "\u{00a9}" },
-    .{ .n = "reg", .v = "\u{00ae}" },
-    .{ .n = "trade", .v = "\u{2122}" },
-    .{ .n = "times", .v = "\u{00d7}" },
-    .{ .n = "middot", .v = "\u{00b7}" },
-    .{ .n = "laquo", .v = "\u{00ab}" },
-    .{ .n = "raquo", .v = "\u{00bb}" },
-    .{ .n = "deg", .v = "\u{00b0}" },
-    .{ .n = "eacute", .v = "\u{00e9}" },
-    .{ .n = "egrave", .v = "\u{00e8}" },
-    .{ .n = "aacute", .v = "\u{00e1}" },
-    .{ .n = "uacute", .v = "\u{00fa}" },
-};
-
-fn entityValue(name: []const u8) ?[]const u8 {
-    for (entity_pairs) |p| {
-        if (std.mem.eql(u8, p.n, name)) return p.v;
-    }
-    return null;
-}
-
-test "article extraction: title, chrome, entities and paragraphs" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const html =
-        \\<!DOCTYPE html>
-        \\<html lang="en"><head><meta charset="utf-8">
-        \\<title>I went hands-on with Google Books &mdash; a review</title>
-        \\<script>let o = { a: 1 };</script>
-        \\<style>.x { color: red }</style></head><body>
-        \\<nav>Menu Home About Apps Games Downloads</nav>
-        \\<h1>I went hands-on with Google&mdash;books&hellip;</h1>
-        \\<p>First paragraph &quot;quoted&quot; with an <a href="/x">important link</a> inside.</p>
-        \\<div>Second block<br />with a break</div>
-        \\<!-- the comment's text never shows -->
-        \\<p>Third</p>
-        \\<p>&amp;&lt;&gt;&#39;&#x201C;unicode&#x201D;</p>
-        \\<footer>Privacy &middot; Terms &middot; (c) site</footer>
-    ;
-    const page = try extract(arena, html);
-    try std.testing.expectEqualStrings("I went hands-on with Google Books \u{2014} a review", page.title);
-    try std.testing.expectEqualStrings(
-        "I went hands-on with Google\u{2014}books\u{2026}\n\nFirst paragraph \"quoted\" with an important link inside.\n\nSecond block\nwith a break\n\nThird\n\n&<>'\u{201c}unicode\u{201d}",
-        page.text,
-    );
-}
-
-test "a title-less page falls back to the first link's host" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const page = try extract(arena, "<div>No title here</div><p>first https://example.com/docs/article one</p>");
-    try std.testing.expectEqualStrings("example.com", page.title);
-    try std.testing.expectEqualStrings("No title here\n\nfirst https://example.com/docs/article one", page.text);
-}
-
-test "an unclosed title is capped" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const html = "<title>" ++ "word " ** 1000;
-    const page = try extract(arena, html);
-    try std.testing.expect(page.title.len <= max_title_bytes + 8);
-}
-
 test "redirect targets: private and loopback addresses are refused" {
     const P = std.Io.net.IpAddress;
     try std.testing.expect(isPrivate(try P.parse("127.0.0.1", 0)));
@@ -683,17 +484,21 @@ test "redirect targets: private and loopback addresses are refused" {
     try std.testing.expect(!isPrivate(try P.parse("2606:4700::1", 0)));
 }
 
-test "entities decode, unknown ones stay" {
-    var buf: [64]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectEqual(@as(usize, 0), try decode("plain words", &w));
-    try std.testing.expectEqualStrings("plain words", buf[0..w.end]);
-    w.end = 0;
-    try std.testing.expectEqual(@as(usize, 2), try decode("a&amp;b&gt;c", &w));
-    try std.testing.expectEqualStrings("a&b>c", buf[0..w.end]);
-    w.end = 0;
-    _ = try decode("&weirdname; &notreally &#xzz &#38;", &w);
-    try std.testing.expectEqualStrings("&weirdname; &notreally &#xzz &", buf[0..w.end]);
+test "publicUrl: loopback, private literals and localhost are not public" {
+    const io = std.testing.io;
+    for ([_][]const u8{
+        "http://127.0.0.1/",      "http://127.0.0.1:8080/admin", "https://localhost/",
+        "http://LOCALHOST:3000/", "http://app.localhost/",       "http://10.0.0.5/",
+        "http://172.16.4.1/",     "http://192.168.1.1/router",   "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/",        "http://[::1]/",               "http://[fe80::1]/",
+        "http://[fd00::1]/",      "http://[::ffff:127.0.0.1]/",  "http://100.64.0.1/",
+        "not a url",              "http:///no-host",
+    }) |url| {
+        try std.testing.expect(!publicUrl(io, url));
+    }
+    // Public literals need no lookup.
+    try std.testing.expect(publicUrl(io, "https://93.184.216.34/"));
+    try std.testing.expect(publicUrl(io, "https://[2606:4700::1]/page?q=1"));
 }
 
 test "readPath: a markdown file reads with its heading as the title" {
@@ -749,4 +554,62 @@ test "readPath: ~/ expands through the home, binary and missing files say why" {
     var diag3: Diag = .{};
     try std.testing.expectError(error.AiFailed, readPath(io, a, "/home/testing", try std.fmt.allocPrint(a, "{s}/gone.md", .{path_buf[0..n]}), &diag3));
     try std.testing.expectEqualStrings("That file doesn't exist on this machine: check the path.", diag3.message);
+}
+
+test "image requests refuse private redirects and cap responses and wait time" {
+    const Server = struct {
+        fn reply(io: std.Io, server: *std.Io.net.Server, response: []const u8) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var input: [8192]u8 = undefined;
+            var reader = stream.reader(io, &input);
+            while (!std.mem.eql(u8, try reader.interface.takeDelimiterInclusive('\n'), "\r\n")) {}
+            if (response.len > 0) {
+                var output: [256]u8 = undefined;
+                var writer = stream.writer(io, &output);
+                try writer.interface.writeAll(response);
+                try writer.interface.flush();
+            } else {
+                _ = try reader.interface.discardRemaining();
+            }
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const ip = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try ip.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/image.png", .{server.socket.address.getPort()});
+    const cases = [_]struct { response: []const u8, status: ?std.http.Status, body: []const u8, issue: []const u8 = "" }{
+        .{ .response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", .status = null, .body = "", .issue = "redirected to a local or private address" },
+        .{ .response = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope", .status = .not_found, .body = "" },
+        .{ .response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n0123456789", .status = .ok, .body = "01234" },
+        .{ .response = "", .status = null, .body = "", .issue = "timed out" },
+    };
+    for (cases) |item| {
+        var pending = try io.concurrent(Server.reply, .{ io, &server, item.response });
+        defer _ = pending.cancel(io) catch {};
+        var sink: std.Io.Writer.Allocating = .init(a);
+        var diag: Diag = .{};
+        const result = fetch(io, gpa, a, .{ .url = url, .sink = &sink.writer, .options = .{
+            .public_only = true,
+            .image = true,
+            .test_loopback_first_hop = true,
+            .limit = 5,
+            .timeout_ms = if (item.response.len == 0) 100 else 2000,
+        } }, &diag);
+        if (item.status) |status| {
+            const received = try result;
+            try std.testing.expectEqual(status, received.status);
+            if (status == .ok) try std.testing.expectEqualStrings("text/plain", received.mime);
+        } else {
+            try std.testing.expectError(error.AiFailed, result);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message, item.issue) != null);
+        }
+        try std.testing.expectEqualStrings(item.body, sink.written());
+        try pending.await(io);
+    }
 }

@@ -13,6 +13,8 @@ test {
     _ = @import("stt_server.zig");
     _ = @import("model_server.zig");
     _ = @import("web_page.zig");
+    _ = @import("web_tags.zig");
+    _ = @import("web_document.zig");
     _ = @import("pdf.zig");
     _ = @import("tts.zig");
     _ = @import("wav.zig");

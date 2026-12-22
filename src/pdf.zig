@@ -10,6 +10,13 @@
 //! each page's number prints at its foot.
 
 const std = @import("std");
+const markdown_parser = @import("pdf_markdown.zig");
+pub const Image = markdown_parser.Image;
+pub const Error = markdown_parser.Error;
+pub const decode64 = markdown_parser.decode64;
+const Block = markdown_parser.Block;
+const EmbeddedImage = markdown_parser.EmbeddedImage;
+const blocks = markdown_parser.blocks;
 
 const page_w: f32 = 595.28; // A4, in points
 const page_h: f32 = 841.89;
@@ -31,21 +38,12 @@ pub const Options = struct {
 
 /// One diagram: `jpeg` is the image as base64 (whatever the page's
 /// canvas.toDataURL('image/jpeg') yields after the prefix).
-pub const Image = struct {
-    key: []const u8,
-    jpeg: []const u8,
-    width: u32 = 0,
-    height: u32 = 0,
-};
-
-pub const Error = error{OutOfMemory};
-
 /// The summary as a PDF file, allocated with `arena`.
 pub fn render(arena: std.mem.Allocator, opts: Options) Error![]const u8 {
     var doc = Doc.init(arena);
     var images: std.ArrayList(Image) = .empty;
     for (opts.images) |image| {
-        if (validImageDimensions(image)) try images.append(arena, image);
+        if (markdown_parser.validImageDimensions(image)) try images.append(arena, image);
     }
     doc.images = images.items;
     try doc.titlePage(opts.title, opts.subtitle);
@@ -66,7 +64,7 @@ pub fn render(arena: std.mem.Allocator, opts: Options) Error![]const u8 {
             },
             .para => {
                 try doc.gap(5);
-                try doc.flowing(b.text, .body, 11, 16.5, 0, "");
+                try doc.flowing(b.text, .{ .font = .body, .size = 11, .lead = 16.5, .indent = 0, .marker = "" });
             },
             .quote => {
                 try doc.gap(6);
@@ -74,7 +72,7 @@ pub fn render(arena: std.mem.Allocator, opts: Options) Error![]const u8 {
             },
             .list => {
                 try doc.gap(if (prev == .list) 2 else 6);
-                try doc.flowing(b.text, .body, 11, 16.5, 10 + @as(f32, @floatFromInt(b.level)) * 14, b.marker);
+                try doc.flowing(b.text, .{ .font = .body, .size = 11, .lead = 16.5, .indent = 10 + @as(f32, @floatFromInt(b.level)) * 14, .marker = b.marker });
             },
             .image => {
                 try doc.gap(8);
@@ -95,292 +93,6 @@ pub fn render(arena: std.mem.Allocator, opts: Options) Error![]const u8 {
 /// Test hooks.
 pub fn blocksForTesting(arena: std.mem.Allocator, markdown: []const u8) Error![]Block {
     return blocks(arena, markdown, &.{});
-}
-
-// ---- the Markdown subset ----------------------------------------------------------------
-
-const Block = struct {
-    kind: Kind,
-    /// List items: the marker as written ("•", "·", "5."); others empty.
-    marker: []const u8 = "",
-    /// Headings: 1-3 (deeper ones flatten); lists: the nesting depth (0-3).
-    level: u8 = 0,
-    text: []const u8,
-    /// An image block: the embedded JPEG (decoded), its size in samples
-    /// and the object number it went into.
-    image: EmbeddedImage = .{},
-
-    const Kind = enum { heading, para, list, quote, code, rule, image };
-};
-
-const EmbeddedImage = struct {
-    jpeg: []const u8 = &.{},
-    width: u32 = 0,
-    height: u32 = 0,
-    /// Its XObject number (the images' objects start at 7, in the order
-    /// they came in the options).
-    object: usize = 0,
-    /// The XObject name to draw with (/Im0, /Im1...).
-    name: []const u8 = "Im0",
-};
-
-fn blocks(arena: std.mem.Allocator, markdown: []const u8, images: []const Image) Error![]Block {
-    var out: std.ArrayList(Block) = .empty;
-    const lines = try std.mem.replaceOwned(u8, arena, markdown, "\r\n", "\n");
-
-    var para: std.ArrayList(u8) = .empty;
-    var quote: std.ArrayList(u8) = .empty;
-    var fence: ?std.ArrayList(u8) = null;
-
-    // A closed accumulated run (a paragraph or a quote) becomes a block,
-    // with its inline markers cleared.
-    const gather = struct {
-        fn one(o: *std.ArrayList(Block), a: std.mem.Allocator, ran: []const u8, k: Block.Kind) Error!void {
-            if (std.mem.trim(u8, ran, " ").len == 0) return;
-            try o.append(a, .{ .kind = k, .text = try plain(a, ran) });
-        }
-    };
-    const drop = struct {
-        fn both(o: *std.ArrayList(Block), a: std.mem.Allocator, para_: *std.ArrayList(u8), quote_: *std.ArrayList(u8)) Error!void {
-            try gather.one(o, a, para_.items, .para);
-            try gather.one(o, a, quote_.items, .quote);
-            para_.clearRetainingCapacity();
-            quote_.clearRetainingCapacity();
-        }
-    };
-
-    var split = std.mem.splitScalar(u8, lines, '\n');
-    var fence_mermaid = false;
-    while (split.next()) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t");
-        // Fenced code: on until the matching fence (all or nothing).
-        if (std.mem.startsWith(u8, trimmed, "```") or std.mem.startsWith(u8, trimmed, "~~~")) {
-            if (fence) |f| {
-                if (f.items.len > 0) {
-                    const crop = f.items[0 .. f.items.len - 1];
-                    if (fence_mermaid) {
-                        if (matched(arena, images, crop)) |img| {
-                            try out.append(arena, .{ .kind = .image, .image = img, .text = "" });
-                            fence = null;
-                            fence_mermaid = false;
-                            continue;
-                        }
-                    }
-                    try out.append(arena, .{ .kind = .code, .text = try arena.dupe(u8, crop) });
-                }
-                fence = null;
-                fence_mermaid = false;
-            } else {
-                try drop.both(&out, arena, &para, &quote);
-                fence = .empty;
-                var info = std.mem.tokenizeAny(u8, trimmed[3..], " \t");
-                fence_mermaid = std.ascii.eqlIgnoreCase(info.next() orelse "", "mermaid");
-            }
-            continue;
-        }
-        if (fence != null) {
-            try fence.?.appendSlice(arena, raw);
-            try fence.?.append(arena, '\n');
-            continue;
-        }
-
-        if (headingOf(raw)) |h| {
-            try drop.both(&out, arena, &para, &quote);
-            try out.append(arena, .{
-                .kind = .heading,
-                .level = @min(h.level, 3),
-                .text = try plain(arena, h.text),
-            });
-            continue;
-        }
-
-        if (isRule(raw)) {
-            try drop.both(&out, arena, &para, &quote);
-            try out.append(arena, .{ .kind = .rule, .text = "" });
-            continue;
-        }
-
-        if (std.mem.startsWith(u8, trimmed, ">")) {
-            try gather.one(&out, arena, para.items, .para);
-            para.clearRetainingCapacity();
-            try quote.appendSlice(arena, std.mem.trimStart(u8, trimmed[1..], " "));
-            try quote.append(arena, ' ');
-            continue;
-        }
-
-        if (listOf(raw)) |it| {
-            try drop.both(&out, arena, &para, &quote);
-            var marker = it.marker;
-            if (marker.len != 0 and (marker[0] < '0' or marker[0] > '9')) {
-                marker = switch (@divTrunc(it.indent, 2)) {
-                    0 => "•",
-                    else => "·",
-                };
-            }
-            try out.append(arena, .{
-                .kind = .list,
-                .marker = marker,
-                .level = @min(@divTrunc(it.indent, 2), 3),
-                .text = try plain(arena, it.text),
-            });
-            continue;
-        }
-
-        if (trimmed.len == 0) {
-            try drop.both(&out, arena, &para, &quote);
-            continue;
-        }
-
-        try gather.one(&out, arena, quote.items, .quote);
-        quote.clearRetainingCapacity();
-        try para.appendSlice(arena, trimmed);
-        try para.append(arena, ' ');
-    }
-    if (fence) |f| {
-        if (f.items.len > 0) {
-            const crop = f.items[0 .. f.items.len - 1];
-            const as_mermaid = fence_mermaid;
-            if (as_mermaid) {
-                if (matched(arena, images, crop)) |img| {
-                    try out.append(arena, .{ .kind = .image, .image = img, .text = "" });
-                } else {
-                    try out.append(arena, .{ .kind = .code, .text = try arena.dupe(u8, crop) });
-                }
-            } else {
-                try out.append(arena, .{ .kind = .code, .text = try arena.dupe(u8, crop) });
-            }
-        }
-    }
-    try drop.both(&out, arena, &para, &quote);
-    return out.items;
-}
-
-/// The image whose key is the fence's source, with its JPEG decoded.
-fn matched(arena: std.mem.Allocator, images: []const Image, crop: []const u8) ?EmbeddedImage {
-    const key = std.mem.trim(u8, crop, " \t\r\n");
-    for (images, 0..) |img, i| {
-        if (!validImageDimensions(img)) continue;
-        if (!std.mem.eql(u8, std.mem.trim(u8, img.key, " \t\r\n"), key)) continue;
-        var out = EmbeddedImage{ .width = img.width, .height = img.height, .object = 7 + i };
-        out.jpeg = decode64(arena, img.jpeg) catch continue;
-        out.name = std.fmt.allocPrint(arena, "Im{d}", .{i}) catch continue;
-        return out;
-    }
-    return null;
-}
-
-fn validImageDimensions(img: Image) bool {
-    return img.width > 0 and img.height > 0 and img.width <= 16384 and img.height <= 16384 and
-        @as(u64, img.width) * img.height <= 32 * 1024 * 1024;
-}
-
-/// The base64 of `payload` decoded; a data-url prefix comes off first.
-pub fn decode64(arena: std.mem.Allocator, payload: []const u8) Error![]u8 {
-    const prefix = "data:image/jpeg;base64,";
-    const b64 = if (std.mem.startsWith(u8, payload, prefix)) payload[prefix.len..] else payload;
-    const Decoder = std.base64.standard.Decoder;
-    const n = Decoder.calcSizeForSlice(b64) catch return error.OutOfMemory;
-    const bytes = arena.alloc(u8, n) catch return error.OutOfMemory;
-    Decoder.decode(bytes, b64) catch return error.OutOfMemory;
-    return bytes;
-}
-
-const Heading = struct { level: usize, text: []const u8 };
-
-fn headingOf(raw: []const u8) ?Heading {
-    var i: usize = 0;
-    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
-    if (i >= raw.len or raw[i] != '#') return null;
-    var level: usize = 0;
-    while (i < raw.len and raw[i] == '#') : (i += 1) level += 1;
-    if (level > 6 or i >= raw.len or (raw[i] != ' ' and raw[i] != '\t')) return null;
-    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
-    return .{ .level = level, .text = raw[i..] };
-}
-
-fn isRule(raw: []const u8) bool {
-    const t = std.mem.trim(u8, raw, " \t");
-    if (t.len < 3) return false;
-    for (t) |c| switch (c) {
-        '-', '_', '*' => {},
-        else => return false,
-    };
-    return true;
-}
-
-const ListItem = struct { marker: []const u8, indent: usize, text: []const u8 };
-
-fn listOf(raw: []const u8) ?ListItem {
-    var indent: usize = 0;
-    while (indent < raw.len and (raw[indent] == ' ' or raw[indent] == '\t')) : (indent += 1) {}
-    const rest = raw[indent..];
-    if (rest.len < 2) return null;
-    const marker_len: usize = switch (rest[0]) {
-        '-', '*', '+' => 1,
-        '0'...'9' => blk: {
-            var k: usize = 0;
-            while (k < rest.len and rest[k] >= '0' and rest[k] <= '9') : (k += 1) {}
-            if (k >= rest.len or (rest[k] != '.' and rest[k] != ')')) return null;
-            break :blk k + 1;
-        },
-        else => return null,
-    };
-    if (rest.len <= marker_len or rest[marker_len] != ' ') return null;
-    return .{
-        .marker = rest[0..marker_len],
-        .indent = indent,
-        .text = rest[marker_len + 1 ..],
-    };
-}
-
-/// The line's text without its inline markers: `**bold**`, `*em*` and
-/// `` `code` `` stay readable, and `[label](url)` reads "label (url)"
-/// unless the label is the url. Marker pairs that never close keep
-/// whatever was after them.
-fn plain(arena: std.mem.Allocator, raw: []const u8) Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    const s = std.mem.trim(u8, raw, " \t");
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c == '`') {
-            const close = std.mem.indexOfScalarPos(u8, s, i + 1, '`') orelse s.len;
-            try out.appendSlice(arena, s[i + 1 .. close]);
-            i = close + 1;
-            continue;
-        }
-        if (c == '[') {
-            if (std.mem.indexOfScalarPos(u8, s, i + 1, ']')) |br| {
-                if (br + 1 < s.len and s[br + 1] == '(') {
-                    if (std.mem.indexOfScalarPos(u8, s, br + 2, ')')) |par| {
-                        const label = s[i + 1 .. br];
-                        const url = s[br + 2 .. par];
-                        try out.appendSlice(arena, label);
-                        if (!std.ascii.eqlIgnoreCase(label, url)) {
-                            try out.appendSlice(arena, " (");
-                            try out.appendSlice(arena, url);
-                            try out.append(arena, ')');
-                        }
-                        i = par + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if (c == '*' or c == '_') {
-            const double = i + 1 < s.len and s[i + 1] == c;
-            const open = i + (if (double) @as(usize, 2) else 1);
-            const needle = if (double) s[i .. i + 2] else s[i .. i + 1];
-            if (std.mem.indexOfPos(u8, s, open, needle)) |at| {
-                try out.appendSlice(arena, s[open..at]);
-                i = at + (if (double) @as(usize, 2) else 1);
-                continue;
-            }
-        }
-        try out.append(arena, c);
-        i += 1;
-    }
-    return std.mem.trim(u8, out.items, " ");
 }
 
 // ---- fonts, bytes and widths ------------------------------------------------------------
@@ -563,7 +275,7 @@ const Doc = struct {
             2 => .{ 14.5, 19 },
             else => .{ 12, 16.5 },
         };
-        try self.flowing(plain_text, .bold, shape[0], shape[1], 0, "");
+        try self.flowing(plain_text, .{ .font = .bold, .size = shape[0], .lead = shape[1], .indent = 0, .marker = "" });
     }
 
     /// Reserve the heading and the following block's first useful portion.
@@ -587,7 +299,20 @@ const Doc = struct {
 
     /// Wrapped text in one face, indented by `indent`. A non-empty `marker`
     /// ("•" or "5.") hangs before a list's first line.
-    fn flowing(self: *Doc, plain_text: []const u8, font: Font, size: f32, lead: f32, indent: f32, marker: []const u8) Error!void {
+    const FlowStyle = struct {
+        font: Font,
+        size: f32,
+        lead: f32,
+        indent: f32,
+        marker: []const u8,
+    };
+
+    fn flowing(self: *Doc, plain_text: []const u8, style: FlowStyle) Error!void {
+        const font = style.font;
+        const size = style.size;
+        const lead = style.lead;
+        const indent = style.indent;
+        const marker = style.marker;
         const bytes = try winansi(self.arena, plain_text);
         const lines = try wrapLines(self.arena, bytes, font, size, text_w - indent - 6);
         self.room(lead);
@@ -672,7 +397,7 @@ const Doc = struct {
         self.image_follows_heading = false;
         if (!tiled) {
             self.room(layout.height + 20);
-            try self.imageTile(img, layout, 0, 0, layout.width, layout.height);
+            try self.imageTile(img, layout, .{ .left = 0, .top = 0, .w = layout.width, .h = layout.height });
             return;
         }
         const overlap_x: f32 = 96;
@@ -697,7 +422,7 @@ const Doc = struct {
                 const label = try std.fmt.allocPrint(self.arena, "Diagram detail - row {d}, column {d} of {d}", .{ row + 1, column + 1, columns });
                 try self.run(label, .quote, 9, margin);
                 self.y -= 22;
-                try self.imageTile(img, layout, @as(f32, @floatFromInt(column)) * (tile_w - overlap_x), top, tile_w, tile_h);
+                try self.imageTile(img, layout, .{ .left = @as(f32, @floatFromInt(column)) * (tile_w - overlap_x), .top = top, .w = tile_w, .h = tile_h });
             }
             if (tile_h >= remaining - 0.01) break;
             top += tile_h - overlap_y;
@@ -705,7 +430,18 @@ const Doc = struct {
         }
     }
 
-    fn imageTile(self: *Doc, img: EmbeddedImage, layout: ImageLayout, left: f32, top: f32, w: f32, h: f32) Error!void {
+    const Tile = struct {
+        left: f32,
+        top: f32,
+        w: f32,
+        h: f32,
+    };
+
+    fn imageTile(self: *Doc, img: EmbeddedImage, layout: ImageLayout, tile: Tile) Error!void {
+        const left = tile.left;
+        const top = tile.top;
+        const w = tile.w;
+        const h = tile.h;
         std.debug.assert(w > 0 and h > 0);
         std.debug.assert(w <= text_w + 0.01);
         const x = margin + (text_w - w) / 2;
@@ -747,7 +483,7 @@ const Doc = struct {
 
     /// The first page's header: the title, a small line under it, a rule.
     fn titlePage(self: *Doc, title: []const u8, subtitle: []const u8) Error!void {
-        try self.flowing(if (title.len == 0) "Summary" else title, .bold, 21, 26, 0, "");
+        try self.flowing(if (title.len == 0) "Summary" else title, .{ .font = .bold, .size = 21, .lead = 26, .indent = 0, .marker = "" });
         if (subtitle.len > 0) {
             self.y -= 4;
             try self.run(try winansi(self.arena, subtitle), .quote, 9.5, margin);
