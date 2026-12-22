@@ -46,8 +46,10 @@ test {
     _ = @import("research_vectors.zig");
     _ = @import("research_search.zig");
     _ = @import("research_store.zig");
+    _ = @import("research_capture.zig");
     _ = @import("research_embed.zig");
     _ = @import("research_vision.zig");
+    _ = @import("research_images.zig");
     _ = @import("research_video_types.zig");
     _ = @import("research_video_tool.zig");
     _ = @import("research_video_ytdlp.zig");
