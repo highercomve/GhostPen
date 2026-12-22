@@ -17,6 +17,10 @@
             .url = "https://github.com/mackron/miniaudio/archive/refs/tags/0.11.25.tar.gz",
             .hash = "N-V-__8AAHNWwAASlNuYbrP1-3UqXdwbYvZ_6nIJhpAcRMfi",
         },
+        .sqlite = .{
+            .url = "https://sqlite.org/2026/sqlite-amalgamation-3530000.zip",
+            .hash = "N-V-__8AAAzxrQBNeXdRXqDQlfE8r_r9PGiSWKATj50chaqM",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "frontend", "README.md" },
 }

@@ -38,4 +38,12 @@ test {
     _ = @import("model_chat_request.zig");
     _ = @import("captions.zig");
     _ = @import("voices.zig");
+    _ = @import("sqlite.zig");
+    _ = @import("research_types.zig");
+    _ = @import("research_schema.zig");
+    _ = @import("research_collections.zig");
+    _ = @import("research_publish.zig");
+    _ = @import("research_vectors.zig");
+    _ = @import("research_search.zig");
+    _ = @import("research_store.zig");
 }

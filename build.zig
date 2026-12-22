@@ -148,6 +148,7 @@ pub fn build(b: *std.Build) void {
     for ([_]?*std.Build.Step.Compile{ app.exe, app.dev_exe }) |maybe| {
         const exe = maybe orelse continue;
         addLlmMemory(b, dep, exe.root_module);
+        addSqlite(b, exe.root_module);
     }
 
     b.installArtifact(cli);
@@ -185,6 +186,7 @@ pub fn build(b: *std.Build) void {
     const guard_fixture_options = b.addOptions();
     guard_fixture_options.addOptionPath("exe", guard_fixture.getEmittedBin());
     tests.root_module.addOptions("process_tree_fixture", guard_fixture_options);
+    addSqlite(b, tests.root_module);
     b.step("test", "Run the unit tests").dependOn(&b.addRunArtifact(tests).step);
 }
 
@@ -199,6 +201,26 @@ fn addLlmMemory(b: *std.Build, dep: *std.Build.Dependency, module: *std.Build.Mo
     module.addCSourceFile(.{
         .file = b.path("src/llm_memory.cpp"),
         .flags = &.{ "-std=c++17", "-O2", "-fno-sanitize=undefined" },
+    });
+}
+
+/// SQLite for Research (src/sqlite.zig, src/research_store.zig): the pinned
+/// amalgamation with FTS5, compiled into the module. No loadable extensions,
+/// foreign keys on, and double-quoted strings refused as SQL identifiers only.
+fn addSqlite(b: *std.Build, module: *std.Build.Module) void {
+    const sqlite = b.dependency("sqlite", .{});
+    module.link_libc = true;
+    module.addCSourceFile(.{
+        .file = sqlite.path("sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-O2",
+            "-fno-sanitize=undefined",
+        },
     });
 }
 
