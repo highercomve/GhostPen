@@ -47,4 +47,13 @@ test {
     _ = @import("research_search.zig");
     _ = @import("research_store.zig");
     _ = @import("research_embed.zig");
+    _ = @import("research_vision.zig");
+    _ = @import("research_video_types.zig");
+    _ = @import("research_video_tool.zig");
+    _ = @import("research_video_ytdlp.zig");
+    _ = @import("research_video_media.zig");
+    _ = @import("research_video_publish.zig");
+    _ = @import("research_video_pipeline.zig");
+    _ = @import("research_video.zig");
+    _ = @import("research_video_test.zig");
 }

@@ -179,6 +179,39 @@ test "the guard relays the command exit status" {
     try testing.expectEqual(@as(u8, 47), term.exited);
 }
 
+test "Research video cancel stops a running ffmpeg stub and its descendant" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const tool = @import("research_video_tool.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "ffmpeg",
+        .data = "#!/bin/sh\nsleep 60 & echo \"$$ $!\" > pids; wait\n",
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const ffmpeg = try std.fs.path.join(arena, &.{ dir, "ffmpeg" });
+    const Cancel = struct {
+        ready: ?[2]std.posix.pid_t = null,
+        flag: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), temp: std.Io.Dir) void {
+            self.ready = readTestPids(temp, "pids") catch null;
+            self.flag.store(true, .release);
+        }
+    };
+    var cancel: Cancel = .{};
+    const button = try std.Thread.spawn(.{}, Cancel.run, .{ &cancel, tmp.dir });
+    const result = tool.runTool(testing.io, arena, &.{ffmpeg}, null, .{ .timeout_ms = 1900, .cwd = dir, .cancel = &cancel.flag }, null);
+    button.join();
+    try testing.expectEqual(tool.Stop.cancelled, (try result).stop);
+    const pids = cancel.ready orelse return error.TestProcessDidNotStart;
+    try testing.expect(!procExists(pids[0]) and !procExists(pids[1]));
+}
+
 test "an invalid guard invocation is refused" {
     try testing.expectEqual(@as(u8, 125), guard.main(testing.io, &.{ "not-a-pid", "--", "ignored" }));
     try testing.expectEqual(@as(u8, 125), guard.main(testing.io, &.{ "2", "--" }));
