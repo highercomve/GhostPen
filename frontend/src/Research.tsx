@@ -12,7 +12,7 @@ import { Icon, type IconName } from "./icons";
 import { openExternal } from "./oriel";
 import {
   cancelVideo, importVideo, reattachVideo, videoJobId, videoNeedsFile, videoRetryable,
-  VideoImport, type VideoRequest, type VideoUpdate,
+  VideoImport, type RerunParts, type VideoRequest, type VideoUpdate,
 } from "./ResearchVideo";
 import ResearchChat from "./ResearchChat";
 import ResearchReader, { figureNumber, KINDS, PROVENANCE, shortDate, sourceLabel, timestamp } from "./ResearchReader";
@@ -211,7 +211,7 @@ export default function Research() {
       (jobId, change) => { setJobs((all) => all.map((entry) => entry.id === jobId ? { ...entry, ...change } : entry), change.stage === "embedding"); },
     ).then((running) => {
       if (!running) return;
-      const request: VideoRequest = { input: running.input, describe: running.describe_frames, confirmed: true };
+      const request: VideoRequest = { input: running.input, describe: running.describe_frames, confirmed: true, again: running.again };
       setJobs((all) => all.some(({ id }) => id === running.job_id) ? all
         : [{ id: running.job_id, input: running.input, collection: running.collection, stage: "reading", video: request, ...running.update }, ...all]);
     }).catch(() => { /* no import to show */ });
@@ -400,9 +400,9 @@ export default function Research() {
   }
 
   /** Import a saved source again: its new version takes the old one's place once it is saved. */
-  function rerun({ source, video, collection: saveTo }: ResearchSource, describe: boolean) {
+  function rerun({ source, video, collection: saveTo }: ResearchSource, parts: RerunParts) {
     const input = source.canonical_url.replace(/^file:\/\//, "");
-    if (video) startVideo({ input, describe, confirmed: true }, saveTo); else start([input], saveTo);
+    if (video) startVideo({ input, describe: true, confirmed: true, again: { source_id: source.source_id, ...parts } }, saveTo); else start([input], saveTo);
   }
 
   function copy(text: string, label: string) {
@@ -575,7 +575,7 @@ export default function Research() {
                 onClick={() => void cancelVideo(job.id).catch((err) => setError(message(err)))}>Cancel</button>}
               {job.stage === "failed" && job.video && videoNeedsFile(job.failure) && job.input && /^https?:\/\//i.test(job.input) && <button className="btn small" onClick={() => {
                 setJobs((all) => all.filter(({ id }) => id !== job.id));
-                startVideo({ ...job.video!, input: null }, job.collection);
+                startVideo({ ...job.video!, input: null, again: null }, job.collection);
               }}>Attach the file…</button>}
               {job.stage === "failed" && job.input && (!job.video || videoRetryable(job.failure)) && <button className="btn small" onClick={() => {
                 setJobs((all) => all.filter(({ id }) => id !== job.id));

@@ -9,6 +9,8 @@ const store = @import("research_store.zig");
 /// The biggest JPEG a frame may be: far more than one of `frame_long_side`
 /// needs.
 pub const max_frame_bytes = 1024 * 1024;
+/// The biggest saved picture read back: frames were larger once.
+pub const max_picture_bytes = @import("web_page.zig").max_image_bytes;
 
 // ---- limits ----------------------------------------------------------------------------
 
@@ -175,6 +177,18 @@ pub const Engines = struct {
     no_vision_reason: []const u8 = "no vision model selected",
 };
 
+/// What to make again of a saved source; what isn't is taken from the
+/// revision it has. The result is a new revision whatever comes out, but
+/// never one that lost its speech or its frames to a failing model.
+pub const Again = struct {
+    source_id: i64,
+    transcript: bool = false,
+    /// Take new frames; they are always described.
+    frames: bool = false,
+    /// Describe the frames it has.
+    descriptions: bool = false,
+};
+
 pub const Options = struct {
     /// The research library the import goes into.
     db_path: [:0]const u8,
@@ -184,6 +198,8 @@ pub const Options = struct {
     env: *const std.process.Environ.Map,
     /// Describe sampled frames (off: a transcript-only import).
     describe_frames: bool = true,
+    /// A saved source run again; null = an import.
+    again: ?Again = null,
     cancel: ?*const std.atomic.Value(bool) = null,
     sink: Sink = .{},
     /// Tests: a shorter download deadline.

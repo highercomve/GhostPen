@@ -260,6 +260,7 @@ pub const Download = struct {
     job_dir: []const u8,
     ffmpeg: ?[]const u8 = null,
     js: ?JsRuntime = null,
+    want: enum { both, picture, sound } = .both,
 };
 
 /// yt-dlp's whole command line. Nothing in it comes from the user but the
@@ -278,7 +279,11 @@ pub fn ytdlpArgs(arena: std.mem.Allocator, d: Download) error{OutOfMemory}![]con
         "--match-filters",
         try std.fmt.allocPrint(arena, "!is_live & duration<=?{d}", .{max_duration_s}),
         "-f",
-        "bv*[height<=720]+ba/b[height<=720]",
+        switch (d.want) {
+            .both => "bv*[height<=720]+ba/b[height<=720]",
+            .picture => "bv[height<=720]/b[height<=720]",
+            .sound => "ba/b[height<=720]",
+        },
         "--max-filesize",
         try std.fmt.allocPrint(arena, "{d}", .{max_download_bytes}),
         "--paths",

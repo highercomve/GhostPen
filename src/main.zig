@@ -168,7 +168,7 @@ pub const Commands = struct {
         "research_embed_pending",    "research_add_video",        "research_video_helpers", "research_chat",
         "research_ask",              "research_delete_answer",    "research_topics",        "research_add_topic",
         "research_remove_topic",     "research_rename_topic",     "research_delete_topic",  "research_suggest_topics",
-        "research_set_auto_topics",
+        "research_set_auto_topics",  "research_run_again",
     };
 
     pub fn get_settings(arena: std.mem.Allocator) !Settings {
@@ -402,6 +402,7 @@ pub const Commands = struct {
     pub const research_add_url = research_ui.Commands.research_add_url;
     pub const research_add_file = research_ui.Commands.research_add_file;
     pub const research_add_video = research_ui.Commands.research_add_video;
+    pub const research_run_again = research_ui.Commands.research_run_again;
     pub const research_cancel_video = research_ui.Commands.research_cancel_video;
     pub const research_video_active = research_ui.Commands.research_video_active;
     pub const research_frame_file = research_ui.Commands.research_frame_file;

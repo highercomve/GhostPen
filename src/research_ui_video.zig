@@ -44,6 +44,8 @@ const VideoActive = struct {
     input: []const u8,
     collection: []const u8,
     describe_frames: bool,
+    /// A saved source run again; null = an import.
+    again: ?video.Again,
     progress: VideoProgress,
 };
 
@@ -139,6 +141,7 @@ const VideoJob = struct {
     collection: []const u8,
     job_id: []const u8,
     describe_frames: bool,
+    again: ?video.Again = null,
     /// This job's own cancel: set by its id, or by the app's end.
     cancel: std.atomic.Value(bool) = .init(false),
     /// The last stage sent, for a window that reattaches (under `video_jobs.mutex`).
@@ -242,6 +245,7 @@ fn runVideo(arena: std.mem.Allocator, job: *VideoJob) !void {
         .collection = job.collection,
         .env = app.env(),
         .describe_frames = job.describe_frames,
+        .again = job.again,
         .cancel = &job.cancel,
         .sink = .{ .ctx = job, .emitFn = videoStage },
     }, &diag) catch |err| switch (err) {
@@ -287,7 +291,6 @@ fn videoWorker(job: *VideoJob) void {
 
 /// Check a video import's input and start its worker; the stages follow as events.
 fn startVideo(arena: std.mem.Allocator, raw: []const u8, name: []const u8, job_id: []const u8, describe_frames: bool, confirmed: bool) !VideoStarted {
-    const gpa = std.heap.smp_allocator;
     const collection = try app.checkCollection(name);
     const input = std.mem.trim(u8, raw, " \t\r\n");
     if (job_id.len == 0 or job_id.len > 64) return oriel.ipc.fail("A video import needs a job id of 1 to 64 bytes.", .{});
@@ -301,7 +304,13 @@ fn startVideo(arena: std.mem.Allocator, raw: []const u8, name: []const u8, job_i
     // Everything that can fail is done before the worker exists: once it
     // is started the job is the worker's, and this call only returns.
     const reply: VideoStarted = .{ .input = try arena.dupe(u8, input), .youtube = youtube };
-    const job = try VideoJob.create(gpa, input, collection, job_id, describe_frames);
+    try launch(try VideoJob.create(std.heap.smp_allocator, input, collection, job_id, describe_frames));
+    return reply;
+}
+
+/// Give a job its worker; it is freed here when it can't have one.
+fn launch(job: *VideoJob) !void {
+    const gpa = std.heap.smp_allocator;
     var owned = false;
     defer if (!owned) job.free(gpa);
 
@@ -324,7 +333,6 @@ fn startVideo(arena: std.mem.Allocator, raw: []const u8, name: []const u8, job_i
         return oriel.ipc.fail("Could not start the video import.", .{});
     };
     owned = true;
-    return reply;
 }
 
 pub const Commands = struct {
@@ -343,6 +351,32 @@ pub const Commands = struct {
         const input = args.input orelse (oriel.dialog.openFile(arena, .{ .title = "Choose a video or audio file" }) catch |err|
             return oriel.ipc.fail("Could not open the file picker ({s}).", .{@errorName(err)})) orelse return null;
         return try startVideo(arena, input, args.collection, args.job_id, args.describe_frames, args.confirmed);
+    }
+
+    /// Make parts of a saved video again: its transcript, its frames (always
+    /// with their descriptions) or only the descriptions of those it has. A
+    /// job like an import: the same events, the same Cancel.
+    pub fn research_run_again(arena: std.mem.Allocator, args: struct {
+        source_id: i64,
+        job_id: []const u8,
+        transcript: bool = false,
+        frames: bool = false,
+        descriptions: bool = false,
+    }) !VideoStarted {
+        if (args.job_id.len == 0 or args.job_id.len > 64) return oriel.ipc.fail("A video import needs a job id of 1 to 64 bytes.", .{});
+        if (!args.transcript and !args.frames and !args.descriptions) return oriel.ipc.fail("Choose what to make again.", .{});
+        const db = try app.openLibrary(arena);
+        defer db.close();
+        const saved = (try db.imageSource(arena, args.source_id)) orelse return oriel.ipc.fail("This source is no longer in the library.", .{});
+        const url = saved.capture.canonical_url;
+        const input = if (std.mem.startsWith(u8, url, "file://")) url["file://".len..] else url;
+        const youtube = video.youtubeId(input) != null;
+        // It may be the job's to free as soon as it is launched.
+        const job = try VideoJob.create(std.heap.smp_allocator, input, saved.collection, args.job_id, true);
+        job.again = .{ .source_id = args.source_id, .transcript = args.transcript, .frames = args.frames, .descriptions = args.descriptions };
+        if (!args.transcript and !args.frames) job.last = .{ .stage = .describing };
+        try launch(job);
+        return .{ .input = input, .youtube = youtube };
     }
 
     /// Stop the video import `job_id` (its download and partial files go).
@@ -364,6 +398,7 @@ pub const Commands = struct {
             .input = try arena.dupe(u8, job.input),
             .collection = try arena.dupe(u8, job.collection),
             .describe_frames = job.describe_frames,
+            .again = job.again,
             .progress = stageProgress(job_id, try arena.dupe(u8, job.input), job.last),
         };
     }

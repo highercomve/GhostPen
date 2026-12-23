@@ -21,7 +21,7 @@ const scopeJson = types.scopeJson;
 /// `fail_after_evidence` (tests) fails it after that many evidence rows.
 pub fn publish(db: sqlite.Db, fail_after_evidence: ?usize, collection: []const u8, capture: Capture) Error!Published {
     if (capture.blocks.len == 0) return error.ResearchEmptyCapture;
-    const hash = contentHash(capture.original_blocks orelse capture.blocks);
+    var hash = contentHash(capture.original_blocks orelse capture.blocks);
 
     try db.begin(.immediate);
     errdefer db.rollback();
@@ -31,11 +31,13 @@ pub fn publish(db: sqlite.Db, fail_after_evidence: ?usize, collection: []const u
     try addMembership(db, collection_id, source.id);
 
     var same_content = false;
-    if (source.current) |revision_id| {
+    if (capture.reworded) {
+        try readHash(db, source.current orelse return error.ResearchStaleCapture, &hash);
+    } else if (source.current) |revision_id| {
         same_content = try hasContent(db, revision_id, &hash);
         // Publish enrichment as a revision so existing citations remain
         // stable and the normal transactional FTS/vector updates apply.
-        if (same_content and !try hasNewDescriptions(db, revision_id, capture.blocks)) {
+        if (same_content and !capture.renewed and !try hasNewDescriptions(db, revision_id, capture.blocks)) {
             try db.commit();
             return .{
                 .source_id = source.id,
@@ -100,6 +102,14 @@ fn addMembership(db: sqlite.Db, collection_id: i64, source_id: i64) Error!void {
     try member.bindInt(1, collection_id);
     try member.bindInt(2, source_id);
     try member.run();
+}
+
+fn readHash(db: sqlite.Db, revision_id: i64, hash: *[64]u8) Error!void {
+    const q = try db.prepare("SELECT content_sha256 FROM revisions WHERE id = ?1");
+    defer q.finalize();
+    try q.bindInt(1, revision_id);
+    if (!try q.step() or q.columnText(0).len != hash.len) return error.ResearchStaleCapture;
+    @memcpy(hash, q.columnText(0));
 }
 
 /// True when `revision_id` holds the content of `hash`.
@@ -218,7 +228,7 @@ fn hasNewDescriptions(db: sqlite.Db, revision_id: i64, blocks: []const Block) Er
     return false;
 }
 
-pub const ImageSource = struct { capture: Capture, collection: []const u8, legacy: bool, content_hash: []const u8 };
+pub const ImageSource = struct { capture: Capture, collection: []const u8, legacy: bool, content_hash: []const u8, meta: []const u8 };
 
 pub fn imageSources(db: sqlite.Db, arena: std.mem.Allocator, scope: Scope, source_id: ?i64) Error![]i64 {
     const q = try db.prepare(
@@ -246,14 +256,14 @@ pub fn imageSource(db: sqlite.Db, arena: std.mem.Allocator, id: i64) Error!?Imag
         \\SELECT s.submitted_url, s.canonical_url, s.title, r.final_url, r.id,
         \\       (SELECT c.name FROM memberships m JOIN collections c ON c.id = m.collection_id
         \\        WHERE m.source_id = s.id ORDER BY c.id LIMIT 1),
-        \\       coalesce(json_extract(r.meta, '$.kept_missing_images'), 0), r.content_sha256
+        \\       coalesce(json_extract(r.meta, '$.kept_missing_images'), 0), r.content_sha256, r.meta
         \\FROM sources s JOIN revisions r ON r.id = s.current_revision_id WHERE s.id = ?1
     );
     defer q.finalize();
     try q.bindInt(1, id);
     if (!try q.step() or q.columnIsNull(5)) return null;
     const rows = try db.prepare(
-        \\SELECT kind, provenance, heading, anchor, text, char_start, char_end, media, alt
+        \\SELECT kind, provenance, heading, anchor, text, char_start, char_end, media, alt, start_ms, end_ms, speaker
         \\FROM evidence WHERE revision_id = ?1 ORDER BY ordinal
     );
     defer rows.finalize();
@@ -270,6 +280,9 @@ pub fn imageSource(db: sqlite.Db, arena: std.mem.Allocator, id: i64) Error!?Imag
         .end = @intCast(rows.columnInt(6)),
         .media = try arena.dupe(u8, rows.columnText(7)),
         .alt = try arena.dupe(u8, rows.columnText(8)),
+        .start_ms = if (rows.columnIsNull(9)) null else rows.columnInt(9),
+        .end_ms = if (rows.columnIsNull(10)) null else rows.columnInt(10),
+        .speaker = try arena.dupe(u8, rows.columnText(11)),
     });
     return .{
         .capture = .{
@@ -284,6 +297,7 @@ pub fn imageSource(db: sqlite.Db, arena: std.mem.Allocator, id: i64) Error!?Imag
         .collection = try arena.dupe(u8, q.columnText(5)),
         .legacy = q.columnInt(6) == 0,
         .content_hash = try arena.dupe(u8, q.columnText(7)),
+        .meta = try arena.dupe(u8, q.columnText(8)),
     };
 }
 

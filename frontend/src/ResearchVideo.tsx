@@ -45,7 +45,12 @@ export interface VideoRequest {
   input: string | null;
   describe: boolean;
   confirmed: boolean;
+  /** A saved source run again; null or absent for a new import. */
+  again?: VideoAgain | null;
 }
+/** What to make again; the rest stays as it is. New frames are always described. */
+export interface RerunParts { transcript: boolean; frames: boolean; descriptions: boolean }
+interface VideoAgain extends RerunParts { source_id: number }
 
 /** A change to the import's row in Activity. */
 export interface VideoUpdate {
@@ -63,6 +68,7 @@ export interface ActiveVideo {
   input: string;
   collection: string;
   describe_frames: boolean;
+  again: VideoAgain | null;
   progress: VideoProgress;
 }
 
@@ -166,9 +172,13 @@ export async function importVideo(jobId: string, collection: string, request: Vi
   await listenForVideo();
   handlers.set(jobId, update);
   try {
-    const started = await invoke<{ input: string; youtube: boolean } | null>("research_add_video", {
-      input: request.input, collection, job_id: jobId, describe_frames: request.describe, confirmed: request.confirmed,
-    });
+    const { again } = request;
+    type Started = { input: string; youtube: boolean } | null;
+    const started = again
+      ? await invoke<Started>("research_run_again", { ...again, job_id: jobId })
+      : await invoke<Started>("research_add_video", {
+        input: request.input, collection, job_id: jobId, describe_frames: request.describe, confirmed: request.confirmed,
+      });
     if (!started) handlers.delete(jobId);
     else update({ input: started.input });
     return started !== null;

@@ -383,6 +383,172 @@ test "frames follow the shots, are saved small, and a shot that comes back is no
     try testing.expectEqual(@as(usize, 2), files);
 }
 
+test "describing again rewrites the frames' texts and keeps the transcript and the pictures (needs ffmpeg)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rig = (try Rig.init(a, &tmp)) orelse return error.SkipZigTest;
+    const clip = try std.fs.path.join(a, &.{ rig.root, "bars.mp4" });
+    try makeClip(a, rig.tools, clip, "smptebars=duration=6:size=320x240:rate=10", true);
+    var fakes: Fakes = .{};
+    var diag: Diag = .{};
+    const opts: types.Options = .{ .db_path = rig.db_path, .input = clip, .collection = "Clips", .env = &rig.env };
+    const first = try addVideo(testing.io, testing.allocator, a, fakes.engines(), opts, &diag);
+    const source = first.published.source_id;
+    const media = try rig.frameMedia(a, first.published.revision_id);
+    // The clip itself isn't needed any more.
+    try std.Io.Dir.cwd().deleteFile(testing.io, clip);
+
+    const Other = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, jpeg: []const u8, _: []const u8, _: *[]const u8) EngineError![]const u8 {
+            std.debug.assert(std.mem.startsWith(u8, jpeg, "\xff\xd8\xff"));
+            return "Seven coloured stripes.";
+        }
+        fn fail(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, why: *[]const u8) EngineError![]const u8 {
+            why.* = "no answer";
+            return error.EngineFailed;
+        }
+    };
+    var reword = opts;
+    reword.again = .{ .source_id = source, .descriptions = true };
+    var gone = opts;
+    gone.again = .{ .source_id = 999, .descriptions = true };
+    // A model that fails changes nothing and deletes nothing.
+    var engines = fakes.engines();
+    engines.describeFn = Other.fail;
+    try testing.expectError(error.VideoFailed, addVideo(testing.io, testing.allocator, a, engines, reword, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "no answer") != null);
+    try testing.expectEqual(first.published.revision_id, try rig.currentRevision(source));
+    _ = try rig.frameBytes(a, media[0]);
+
+    engines.describeFn = Other.describe;
+    engines.vision_model = "other-vision";
+    const units = fakes.units;
+    const again = try addVideo(testing.io, testing.allocator, a, engines, reword, &diag);
+    try testing.expectEqual(units, fakes.units);
+    try testing.expect(again.published.new_revision);
+    try testing.expectEqual(source, again.published.source_id);
+    try testing.expectEqual(first.published.collection_id, again.published.collection_id);
+    try testing.expectEqual(again.published.revision_id, try rig.currentRevision(source));
+    // The same pictures, where they were.
+    const same = try rig.frameMedia(a, again.published.revision_id);
+    try testing.expectEqualStrings(media[0], same[0]);
+    _ = try rig.frameBytes(a, same[0]);
+    {
+        const lib = try store.Store.open(rig.db_path, null);
+        defer lib.close();
+        const scope = try lib.everything(a);
+        try testing.expectEqual(@as(usize, 1), (try lib.search(a, scope, "stripes", 5)).len);
+        try testing.expectEqual(@as(usize, 0), (try lib.search(a, scope, "television", 5)).len);
+        const q = try lib.db.prepare(
+            \\SELECT (SELECT count(*) FROM evidence n JOIN evidence o ON o.revision_id = ?1 AND o.ordinal = n.ordinal
+            \\        WHERE n.revision_id = ?2 AND n.kind = 'transcript' AND n.text = o.text AND n.speaker = o.speaker
+            \\          AND n.start_ms = o.start_ms AND n.end_ms = o.end_ms),
+            \\       (SELECT content_sha256 FROM revisions WHERE id = ?1) = (SELECT content_sha256 FROM revisions WHERE id = ?2),
+            \\       (SELECT json_extract(meta, '$.vision_model') FROM revisions WHERE id = ?2)
+        );
+        defer q.finalize();
+        try q.bindInt(1, first.published.revision_id);
+        try q.bindInt(2, again.published.revision_id);
+        try testing.expect(try q.step());
+        try testing.expectEqual(@as(i64, @intCast(first.transcript_blocks)), q.columnInt(0));
+        try testing.expectEqual(@as(i64, 1), q.columnInt(1));
+        try testing.expectEqualStrings("other-vision", q.columnText(2));
+    }
+    try testing.expectError(error.VideoFailed, addVideo(testing.io, testing.allocator, a, engines, gone, &diag));
+}
+
+test "new frames for a saved source: its transcript stays, and a dead vision model costs nothing (needs ffmpeg)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rig = (try Rig.init(a, &tmp)) orelse return error.SkipZigTest;
+    const clip = try std.fs.path.join(a, &.{ rig.root, "bars.mp4" });
+    try makeClip(a, rig.tools, clip, "smptebars=duration=6:size=320x240:rate=10", true);
+    var fakes: Fakes = .{};
+    var diag: Diag = .{};
+    var opts: types.Options = .{ .db_path = rig.db_path, .input = clip, .env = &rig.env };
+    const first = try addVideo(testing.io, testing.allocator, a, fakes.engines(), opts, &diag);
+    const source = first.published.source_id;
+    const units = fakes.units;
+
+    opts.again = .{ .source_id = source, .frames = true };
+    var engines = fakes.engines();
+    engines.whisper_model = "not-used";
+    const Dead = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, why: *[]const u8) EngineError![]const u8 {
+            why.* = "no answer";
+            return error.EngineFailed;
+        }
+    };
+    engines.describeFn = Dead.describe;
+    try testing.expectError(error.VideoFailed, addVideo(testing.io, testing.allocator, a, engines, opts, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "was kept") != null);
+    try testing.expectEqual(first.published.revision_id, try rig.currentRevision(source));
+
+    // Even the same pictures: they were asked for again.
+    engines.describeFn = fakes.engines().describeFn;
+    const again = try addVideo(testing.io, testing.allocator, a, engines, opts, &diag);
+    try testing.expectEqual(units, fakes.units);
+    try testing.expect(again.published.new_revision);
+    try testing.expectEqual(source, again.published.source_id);
+    try testing.expectEqual(first.transcript_blocks, again.transcript_blocks);
+    try testing.expectEqual(@as(usize, 1), again.frames_described);
+    const old = try rig.frameMedia(a, first.published.revision_id);
+    const new = try rig.frameMedia(a, again.published.revision_id);
+    try testing.expect(!std.mem.eql(u8, old[0], new[0]));
+    _ = try rig.frameBytes(a, new[0]);
+    {
+        const lib = try store.Store.open(rig.db_path, null);
+        defer lib.close();
+        const saved = (try lib.imageSource(a, source)).?;
+        try testing.expect(std.mem.indexOf(u8, saved.meta, "fake-whisper") != null);
+        var speakers: usize = 0;
+        for (saved.capture.blocks) |block| speakers += @intFromBool(block.kind == .transcript and block.speaker.len > 0 and block.end_ms != null);
+        try testing.expectEqual(first.transcript_blocks, speakers);
+    }
+    // Only the transcript: the frames stay, their pictures where they are;
+    // then with new descriptions of them.
+    const Later = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: *[]const u8) EngineError![]const u8 {
+            return "Seven coloured stripes.";
+        }
+    };
+    for ([_]bool{ false, true }) |descriptions| {
+        engines.whisper_model = "new-whisper";
+        engines.vision_model = "new-vision";
+        engines.describeFn = if (descriptions) Later.describe else Dead.describe;
+        opts.again = .{ .source_id = source, .transcript = true, .descriptions = descriptions };
+        const before = fakes.units;
+        const spoken = try addVideo(testing.io, testing.allocator, a, engines, opts, &diag);
+        try testing.expectEqual(before + 1, fakes.units);
+        try testing.expect(spoken.published.new_revision);
+        const kept = try rig.frameMedia(a, spoken.published.revision_id);
+        try testing.expectEqualStrings(new[0], kept[0]);
+        _ = try rig.frameBytes(a, kept[0]);
+        const lib = try store.Store.open(rig.db_path, null);
+        defer lib.close();
+        const saved = (try lib.imageSource(a, source)).?;
+        try testing.expect(std.mem.indexOf(u8, saved.meta, "new-whisper") != null);
+        try testing.expectEqual(descriptions, std.mem.indexOf(u8, saved.meta, "new-vision") != null);
+        try testing.expectEqual(@as(usize, if (descriptions) 1 else 0), (try lib.search(a, try lib.everything(a), "stripes", 5)).len);
+    }
+    // No speech model: what it has is kept.
+    engines.transcribeFn = null;
+    try testing.expectError(error.VideoFailed, addVideo(testing.io, testing.allocator, a, engines, opts, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "was kept") != null);
+    opts.again = .{ .source_id = source, .frames = true };
+    // Another file is not this source's video.
+    const other = try std.fs.path.join(a, &.{ rig.root, "other-bars.mp4" });
+    try makeClip(a, rig.tools, other, "testsrc=duration=6:size=320x240:rate=10", true);
+    opts.input = other;
+    try testing.expectError(error.VideoFailed, addVideo(testing.io, testing.allocator, a, engines, opts, &diag));
+}
+
 test "two clips with the same transcript keep their own frames; the same clip again is the same revision" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

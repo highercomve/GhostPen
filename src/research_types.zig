@@ -104,6 +104,11 @@ pub const Capture = struct {
     /// Source content before optional media descriptions are added.
     original_blocks: ?[]const Block = null,
     expected_revision: ?i64 = null,
+    /// The current revision with its descriptions written anew: a new
+    /// revision of the same content, and so with the same hash.
+    reworded: bool = false,
+    /// Asked for again: a new revision also when the content is the same.
+    renewed: bool = false,
     /// Acquisition provenance as a JSON object (tool and model versions, a
     /// YouTube video id, duration): stored with the revision.
     meta: []const u8 = "{}",

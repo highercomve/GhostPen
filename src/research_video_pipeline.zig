@@ -12,6 +12,7 @@ const ffmpeg = @import("research_video_media.zig");
 const publishing = @import("research_video_publish.zig");
 const wav = @import("wav.zig");
 const meeting_store = @import("meeting_store.zig");
+const store = @import("research_store.zig");
 
 const Run = types.Run;
 const Error = types.Error;
@@ -258,11 +259,15 @@ fn grabFrames(run: Run, input: ffmpeg.Input, dir: []const u8, count: *FrameCount
     return kept.items;
 }
 
+/// A frame's picture to describe.
+const Shot = struct { ms: u64, path: []const u8 };
+
 const Describing = struct {
     shared: Shared,
-    dir: []const u8,
     hint: []const u8,
-    frames: []const ffmpeg.Grab,
+    frames: []const Shot,
+    /// The pictures are this import's: one without a description goes.
+    staged: bool,
     /// Per frame: its description; null = there is none.
     described: []?publishing.Frame,
     // Under `shared.mutex`:
@@ -272,10 +277,9 @@ const Describing = struct {
     count: *FrameCount,
 
     fn one(self: *Describing, i: usize) void {
-        const run = self.shared.run;
-        const staged = stagedFrame(run.arena, self.dir, self.frames[i].ms) catch |err| return self.shared.fail(err, .{});
-        if (self.begin()) self.described[i] = self.describe(staged, self.frames[i].ms) catch |err| return self.shared.fail(err, .{});
-        if (self.described[i] == null) std.Io.Dir.cwd().deleteFile(run.io, staged) catch {};
+        const shot = self.frames[i];
+        if (self.begin()) self.described[i] = self.describe(shot) catch |err| return self.shared.fail(err, .{});
+        if (self.staged and self.described[i] == null) std.Io.Dir.cwd().deleteFile(self.shared.run.io, shot.path) catch {};
     }
 
     /// False when the step is over (cancelled, or the model is gone).
@@ -289,10 +293,10 @@ const Describing = struct {
         return true;
     }
 
-    fn describe(self: *Describing, staged: []const u8, ms: u64) error{OutOfMemory}!?publishing.Frame {
+    fn describe(self: *Describing, shot: Shot) error{OutOfMemory}!?publishing.Frame {
         const run = self.shared.run;
         const engines = run.engines;
-        const picture = std.Io.Dir.cwd().readFileAlloc(run.io, staged, run.gpa, .limited(types.max_frame_bytes)) catch {
+        const picture = std.Io.Dir.cwd().readFileAlloc(run.io, shot.path, run.gpa, .limited(types.max_picture_bytes)) catch {
             self.note(.missed);
             return null;
         };
@@ -306,9 +310,7 @@ const Describing = struct {
             },
         };
         self.note(.described);
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(picture, &digest, .{});
-        return .{ .ms = ms, .text = text, .sha = std.fmt.bytesToHex(digest, .lower) };
+        return .{ .ms = shot.ms, .text = text, .sha = hexSha(picture) };
     }
 
     const Outcome = union(enum) { described, missed, refused: []const u8 };
@@ -341,23 +343,31 @@ fn describeFrames(run: Run, input: ffmpeg.Input, title: []const u8) Error!Frames
     const dir = try std.fs.path.join(arena, &.{ input.job_dir, publishing.staged_frames });
     std.Io.Dir.cwd().createDirPath(run.io, dir) catch return run.fail(.failed, "The import's working folder couldn't be written.");
     var count: FrameCount = .{};
-    const frames = try grabFrames(run, input, dir, &count);
-    const sampled = frames.len + count.missed;
-    const results = try arena.alloc(?publishing.Frame, frames.len);
-    @memset(results, null);
-    var describing: Describing = .{
-        .shared = .{ .run = run },
-        .dir = dir,
-        .hint = try std.fmt.allocPrint(arena, "a frame of the video \"{s}\"", .{title}),
-        .frames = frames,
-        .described = results,
-        .count = &count,
-    };
-    forEach(&describing, frames.len, run.engines.describe_at_once);
-    try describing.shared.result();
+    const grabs = try grabFrames(run, input, dir, &count);
+    const sampled = grabs.len + count.missed;
+    const shots = try arena.alloc(Shot, grabs.len);
+    for (shots, grabs) |*shot, grab| shot.* = .{ .ms = grab.ms, .path = try stagedFrame(arena, dir, grab.ms) };
+    const results = try describeShots(run, shots, title, true, &count);
     var described: std.ArrayList(publishing.Frame) = .empty;
     for (results) |result| if (result) |frame| try described.append(arena, frame);
     return .{ .described = described.items, .sampled = sampled, .skipped = try framesSkipped(arena, count, sampled, described.items.len) };
+}
+
+/// Ask for the description of every picture; null where there is none.
+fn describeShots(run: Run, shots: []const Shot, title: []const u8, staged: bool, count: *FrameCount) Error![]const ?publishing.Frame {
+    const results = try run.arena.alloc(?publishing.Frame, shots.len);
+    @memset(results, null);
+    var describing: Describing = .{
+        .shared = .{ .run = run },
+        .hint = try std.fmt.allocPrint(run.arena, "a frame of the video \"{s}\"", .{title}),
+        .frames = shots,
+        .staged = staged,
+        .described = results,
+        .count = count,
+    };
+    forEach(&describing, shots.len, run.engines.describe_at_once);
+    try describing.shared.result();
+    return results;
 }
 
 /// Why frames are missing, for the import's record.
@@ -465,6 +475,7 @@ fn acquireYoutube(run: Run, fetch: Fetch) Error!Source {
         .job_dir = fetch.job_dir,
         .ffmpeg = fetch.tools.ffmpeg,
         .js = try ytdlp.findJsRuntime(io, arena, opts.env),
+        .want = if (opts.again) |again| (if (!again.transcript) .picture else if (!again.frames) .sound else .both) else .both,
     });
     const url = try ytdlp.youtubeUrl(arena, fetch.id);
     return .{
@@ -500,6 +511,109 @@ fn acquireFile(run: Run, input: []const u8) Error!Source {
     };
 }
 
+/// What a source has now, for the parts that aren't made again.
+const Saved = struct {
+    turns: []const Seg,
+    frames: []const publishing.Frame,
+    meta: publishing.Made,
+};
+
+fn loadSaved(run: Run, research_dir: []const u8, source_id: i64, canonical: []const u8) Error!Saved {
+    const arena = run.arena;
+    const saved = try savedSource(run, source_id);
+    // Another video's words must never end up under this one.
+    if (!std.mem.eql(u8, saved.capture.canonical_url, canonical)) return run.fail(.bad_input, "That isn't the video this source was made from.");
+    var turns: std.ArrayList(Seg) = .empty;
+    var frames: std.ArrayList(publishing.Frame) = .empty;
+    for (saved.capture.blocks) |block| {
+        const start: u64 = @intCast(@max(0, block.start_ms orelse 0));
+        switch (block.kind) {
+            .transcript => try turns.append(arena, .{ .start_ms = start, .end_ms = @intCast(@max(0, block.end_ms orelse block.start_ms orelse 0)), .speaker = block.speaker, .text = block.text }),
+            .frame => {
+                // By its bytes, as when it was imported; by its name when the file is gone.
+                const path = try publishing.mediaPath(arena, research_dir, block.media);
+                const bytes = if (path) |p| std.Io.Dir.cwd().readFileAlloc(run.io, p, run.gpa, .limited(types.max_picture_bytes)) catch null else null;
+                defer if (bytes) |b| run.gpa.free(b);
+                try frames.append(arena, .{ .ms = start, .text = block.text, .sha = hexSha(bytes orelse block.media), .media = block.media });
+            },
+            else => {},
+        }
+    }
+    return .{ .turns = turns.items, .frames = frames.items, .meta = publishing.madeWith(arena, saved.meta) };
+}
+
+fn hexSha(bytes: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn savedSource(run: Run, source_id: i64) Error!store.Store.ImageSource {
+    const db = try publishing.openStore(run);
+    defer db.close();
+    return (db.imageSource(run.arena, source_id) catch |err|
+        return run.failFmt(.failed, "The source couldn't be read ({s}).", .{@errorName(err)})) orelse
+        run.fail(.failed, "This source is no longer in the library.");
+}
+
+/// Describe the frames of `saved` again: each new text in place of the old
+/// one, which a frame the model fails on keeps. Adds to `skipped` how many did.
+fn describeSaved(run: Run, research_dir: []const u8, frames: []const publishing.Frame, title: []const u8, skipped: *std.ArrayList([]const u8)) Error![]const publishing.Frame {
+    const arena = run.arena;
+    if (run.engines.describeFn == null) return run.failFmt(.failed, "The frames can't be described: {s}.", .{run.engines.no_vision_reason});
+    const out = try arena.dupe(publishing.Frame, frames);
+    var shots: std.ArrayList(Shot) = .empty;
+    var places: std.ArrayList(usize) = .empty;
+    for (frames, 0..) |frame, i| {
+        const path = (try publishing.mediaPath(arena, research_dir, frame.media)) orelse continue;
+        try shots.append(arena, .{ .ms = frame.ms, .path = path });
+        try places.append(arena, i);
+    }
+    var count: FrameCount = .{};
+    const results = try describeShots(run, shots.items, title, false, &count);
+    var described: usize = 0;
+    for (results, places.items) |result, place| if (result) |frame| {
+        out[place].text = frame.text;
+        described += 1;
+    };
+    if (described == 0) return run.failFmt(.failed, "No frame was described, so the version you have was kept: {s}.", .{if (count.why_refused.len > 0) count.why_refused else "their pictures couldn't be read"});
+    if (described < frames.len) try skipped.append(arena, try std.fmt.allocPrint(arena, "frames: {d} of {d} keep their earlier description{s}{s}", .{
+        frames.len - described, frames.len, if (count.why_refused.len > 0) ": " else "", count.why_refused,
+    }));
+    return out;
+}
+
+/// Only new descriptions: nothing is downloaded, transcribed or grabbed.
+/// They become a revision of the same content over the same pictures.
+fn describeAgain(run: Run, research_dir: []const u8, source_id: i64) Error!Added {
+    const arena = run.arena;
+    const source = try savedSource(run, source_id);
+    const saved = try loadSaved(run, research_dir, source_id, source.capture.canonical_url);
+    if (saved.frames.len == 0) return run.fail(.failed, "This source has no saved frames: take new ones.");
+    var skipped: std.ArrayList([]const u8) = .empty;
+    const frames = try describeSaved(run, research_dir, saved.frames, source.capture.title, &skipped);
+    if (run.cancelled()) return run.stopped();
+    run.opts.sink.emit(.{ .stage = .publishing });
+    var capture = source.capture;
+    capture.blocks = try publishing.buildBlocks(arena, saved.turns, frames, "");
+    capture.original_blocks = null;
+    capture.reworded = true;
+    capture.meta = try publishing.rewordedMeta(arena, source.meta, run.engines.vision_model, skipped.items);
+    const db = try publishing.openStore(run);
+    defer db.close();
+    const published = db.publish(source.collection, capture) catch |err| return switch (err) {
+        error.ResearchStaleCapture => run.fail(.failed, "The source changed while its frames were described: try again."),
+        else => run.failFmt(.failed, "The descriptions couldn't be saved ({s}).", .{@errorName(err)}),
+    };
+    return .{
+        .published = published,
+        .title = source.capture.title,
+        .transcript_blocks = saved.turns.len,
+        .frames_described = frames.len,
+        .skipped = skipped.items,
+    };
+}
+
 /// Import one video or audio source into `opts.collection` of the library
 /// at `opts.db_path`: acquire, probe, transcribe, diarize, describe frames,
 /// publish. The job folder (and with it a download, unless `keep_media` is
@@ -511,6 +625,7 @@ pub fn addVideo(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
     if (video_id == null and ytdlp.isLink(input) and !std.mem.startsWith(u8, input, "file://"))
         return run.fail(.bad_input, "Video mode takes a YouTube video link (not a playlist or a channel) or a local media file.");
     const research_dir = std.fs.path.dirname(opts.db_path) orelse return run.fail(.failed, "The research library has no folder.");
+    if (opts.again) |again| if (!again.transcript and !again.frames) return describeAgain(run, research_dir, again.source_id);
     const settings = blk: {
         const db = try publishing.openStore(run);
         defer db.close();
@@ -531,15 +646,29 @@ pub fn addVideo(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
     const work: ffmpeg.Input = .{ .tools = tools, .path = source.media_path, .media = media, .job_dir = job.dir };
 
     var skipped: std.ArrayList([]const u8) = .empty;
-    const turns = try transcript(run, work, &skipped);
+    const again: ?types.Again = opts.again;
+    const saved: ?Saved = if (again) |a| try loadSaved(run, research_dir, a.source_id, source.canonical) else null;
+    const keep_turns = if (again) |a| !a.transcript else false;
+    const turns = if (keep_turns) saved.?.turns else try transcript(run, work, &skipped);
+    if (saved) |s| if (turns.len == 0 and s.turns.len > 0)
+        return run.failFmt(.failed, "No new transcript was made, so the version you have was kept ({s}).", .{try std.mem.join(arena, "; ", skipped.items)});
     var frames: Frames = .{};
-    if (!media.has_video) {
+    var vision_model = run.engines.vision_model;
+    if (again != null and !again.?.frames) {
+        const have = saved.?;
+        frames = .{ .described = have.frames, .sampled = @max(have.meta.frames_sampled, have.frames.len) };
+        if (again.?.descriptions and have.frames.len > 0) {
+            frames.described = try describeSaved(run, research_dir, have.frames, source.title, &skipped);
+        } else vision_model = have.meta.vision_model;
+    } else if (!media.has_video) {
         try skipped.append(arena, "frames: the media has no video track");
-    } else if (!opts.describe_frames) {
+    } else if (!opts.describe_frames and again == null) {
         try skipped.append(arena, "frames: describing frames was turned off");
     } else {
         frames = try describeFrames(run, work, source.title);
         try skipped.appendSlice(arena, frames.skipped);
+        if (again != null and (frames.sampled == 0 or frames.described.len * 2 < frames.sampled))
+            return run.failFmt(.failed, "Only {d} of {d} frames could be described, so the version you have was kept ({s}).", .{ frames.described.len, frames.sampled, try std.mem.join(arena, "; ", frames.skipped) });
     }
     if (turns.len == 0 and frames.described.len == 0)
         return run.failFmt(.failed, "Nothing to index: no speech was transcribed and no frames were described ({s}).", .{try std.mem.join(arena, "; ", skipped.items)});
@@ -550,6 +679,8 @@ pub fn addVideo(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
         .source = source,
         .duration_ms = media.duration_ms,
         .turns = turns,
+        .whisper_model = if (keep_turns) saved.?.meta.whisper_model else run.engines.whisper_model,
+        .vision_model = vision_model,
         .frames = frames,
         .settings = settings,
         .skipped = &skipped,
@@ -614,7 +745,7 @@ test "frames described on several threads keep their order; a model that is gone
             return std.fmt.allocPrint(arena, "picture {d}", .{jpeg[0]});
         }
     };
-    const frames = try a.alloc(ffmpeg.Grab, 40);
+    const frames = try a.alloc(Shot, 40);
     const env = std.process.Environ.Map.init(a);
     for ([_]struct { works_for: usize, at_once: usize }{
         .{ .works_for = 1000, .at_once = 4 },
@@ -622,8 +753,8 @@ test "frames described on several threads keep their order; a model that is gone
         .{ .works_for = 0, .at_once = 1 },
     }) |case| {
         for (frames, 0..) |*frame, i| {
-            frame.* = .{ .ms = i * 5_000, .look = 0 };
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try stagedFrame(a, dir, frame.ms), .data = &.{@intCast(i)} });
+            frame.* = .{ .ms = i * 5_000, .path = try stagedFrame(a, dir, i * 5_000) };
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = frame.path, .data = &.{@intCast(i)} });
         }
         var model: Model = .{ .works_for = case.works_for };
         var diag: Diag = .{};
@@ -639,9 +770,9 @@ test "frames described on several threads keep their order; a model that is gone
                 .opts = .{ .db_path = "", .input = "", .env = &env },
                 .diag = &diag,
             } },
-            .dir = dir,
             .hint = "",
             .frames = frames,
+            .staged = true,
             .described = results,
             .count = &count,
         };
@@ -661,7 +792,7 @@ test "frames described on several threads keep their order; a model that is gone
         }
         // Only a described frame keeps its picture.
         for (results, frames) |result, frame| {
-            const there = if (std.Io.Dir.cwd().access(io, try stagedFrame(a, dir, frame.ms), .{})) true else |_| false;
+            const there = if (std.Io.Dir.cwd().access(io, frame.path, .{})) true else |_| false;
             try testing.expectEqual(result != null, there);
         }
     }

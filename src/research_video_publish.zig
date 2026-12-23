@@ -20,6 +20,9 @@ pub const Frame = struct {
     text: []const u8,
     /// The hex SHA-256 of the JPEG: what the frame is, for the revision's hash.
     sha: [64]u8,
+    /// Where its picture is already, for one a saved revision has; "" = it
+    /// waits in the job's folder.
+    media: []const u8 = "",
 };
 
 pub const Frames = struct {
@@ -50,7 +53,7 @@ pub fn buildBlocks(arena: std.mem.Allocator, turns: []const Seg, frames: []const
                 .provenance = .generated,
                 .start_ms = @as(i64, @intCast(frames[f].ms)),
                 .text = frames[f].text,
-                .media = try frameMedia(arena, folder, frames[f].ms),
+                .media = if (frames[f].media.len > 0) frames[f].media else try frameMedia(arena, folder, frames[f].ms),
                 .start = offset,
                 .end = offset + frames[f].text.len,
             };
@@ -125,7 +128,9 @@ pub fn mediaPath(arena: std.mem.Allocator, research_dir: []const u8, media: []co
 fn install(run: Run, p: Publication, keep: ?[]const u8) !void {
     const io = run.io;
     const arena = run.arena;
-    const frames = p.frames.described.len;
+    // Frames taken over from the revision before stay where they are.
+    var frames: usize = 0;
+    for (p.frames.described) |frame| frames += @intFromBool(frame.media.len == 0);
     if (frames == 0 and keep == null) return;
     const root = try std.fs.path.join(arena, &.{ p.research_dir, media_root });
     try std.Io.Dir.cwd().createDirPath(io, root);
@@ -160,6 +165,25 @@ pub const Meta = struct {
     media_file: []const u8,
     skipped: []const []const u8,
 };
+
+/// What made a revision, from its `meta`; empty where it doesn't say.
+pub const Made = struct { whisper_model: []const u8 = "", vision_model: []const u8 = "", frames_sampled: usize = 0 };
+
+pub fn madeWith(arena: std.mem.Allocator, meta: []const u8) Made {
+    return std.json.parseFromSliceLeaky(Made, arena, meta, .{ .ignore_unknown_fields = true }) catch .{};
+}
+
+/// A revision's `meta` for its frames described again by `vision_model`;
+/// one that can't be read stays as it is.
+pub fn rewordedMeta(arena: std.mem.Allocator, old: []const u8, vision_model: []const u8, skipped: []const []const u8) error{OutOfMemory}![]const u8 {
+    var meta = std.json.parseFromSliceLeaky(Meta, arena, old, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => old,
+    };
+    meta.vision_model = vision_model;
+    meta.skipped = skipped;
+    return std.json.Stringify.valueAlloc(arena, meta, .{});
+}
 
 // ---- the library -----------------------------------------------------------------------
 
@@ -215,6 +239,10 @@ pub const Publication = struct {
     source: Source,
     duration_ms: u64,
     turns: []const Seg,
+    /// What made the turns.
+    whisper_model: []const u8,
+    /// What made the frames' descriptions.
+    vision_model: []const u8,
     frames: Frames,
     settings: Settings,
     /// What the import left out, and why: this step may add to it.
@@ -234,8 +262,8 @@ fn metaJson(run: Run, p: Publication, keep: ?[]const u8) Error![]const u8 {
         .license = source.license,
         .duration_ms = p.duration_ms,
         .ytdlp_version = source.ytdlp_version,
-        .whisper_model = if (p.turns.len > 0) run.engines.whisper_model else "",
-        .vision_model = if (p.frames.described.len > 0) run.engines.vision_model else "",
+        .whisper_model = if (p.turns.len > 0) p.whisper_model else "",
+        .vision_model = if (p.frames.described.len > 0) p.vision_model else "",
         .frames_sampled = p.frames.sampled,
         .frames_described = p.frames.described.len,
         .media_file = if (keep) |kept| try std.fmt.allocPrint(arena, media_root ++ "/{s}/source{s}", .{ p.job_id, std.fs.path.extension(kept) }) else "",
@@ -265,6 +293,7 @@ pub fn publish(run: Run, p: Publication) Error!Added {
             .title = source.title,
             .blocks = blocks,
             .original_blocks = try identityBlocks(arena, blocks, p.frames.described),
+            .renewed = opts.again != null,
             .meta = meta,
         }) catch |err| return run.failFmt(.failed, "The import couldn't be saved ({s}).", .{@errorName(err)});
     };

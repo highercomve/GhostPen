@@ -108,6 +108,8 @@
 .research-again p { flex: 1 1 320px; margin: 0; line-height: 1.5; }
 .research-again .checkbox { display: flex; align-items: center; gap: 8px; margin: 0; }
 
+.research-again-parts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+
 /* The reader: a meeting's reading column, with pictures. */
 .research-back { display: inline-block; margin-bottom: 6px; font-size: 13px; text-decoration: none; }
 .research-workspace .mt-line { padding-block: 6px; }

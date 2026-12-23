@@ -28,6 +28,7 @@ pub const videoShutdown = video_ui.videoShutdown;
 
 pub const Commands = struct {
     pub const research_add_video = video_ui.Commands.research_add_video;
+    pub const research_run_again = video_ui.Commands.research_run_again;
     pub const research_cancel_video = video_ui.Commands.research_cancel_video;
     pub const research_video_active = video_ui.Commands.research_video_active;
     pub const research_frame_file = video_ui.Commands.research_frame_file;

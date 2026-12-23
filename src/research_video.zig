@@ -56,6 +56,7 @@ pub const mediaPath = publishing.mediaPath;
 pub const ytdlpPathSetting = publishing.ytdlpPathSetting;
 pub const sweepJobs = pipeline.sweepJobs;
 pub const addVideo = pipeline.addVideo;
+pub const Again = types.Again;
 
 /// What the Video tab shows before an import.
 pub const HelperStatus = struct {
