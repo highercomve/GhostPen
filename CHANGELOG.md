@@ -2,6 +2,40 @@
 
 This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
+## [0.6.0] - 2026-12-22
+
+### Added
+
+- Research: a local library of sources you can search, read, cite and ask
+  about. Open it from the tray, the app window or `ghostpen --research`.
+  - Save public web pages and local HTML, Markdown or text files. The
+    vision profile you choose describes their pictures.
+  - Save videos, from a file or a YouTube link, as a transcript with
+    speakers and times and described frames. This needs ffmpeg; YouTube
+    also needs your own yt-dlp with deno or node.
+  - Search by keyword and by meaning, open a match in its place in the
+    source, and copy a citation.
+  - Ask about one source or the whole library. Answers cite the passages
+    they use and are saved.
+  - `ghostpen research` does the same from a terminal, and
+    `ghostpen research mcp` is a read-only MCP server that sees only the
+    collections you grant.
+- `ghostpen-cli transcribe` writes a file's words with their times as JSON.
+- Meetings have a Stop transcription button.
+
+### Changed
+
+- Summaries of web pages leave out the site's menus and link lists.
+- The programs GhostPen starts (Whisper, the local model, ffmpeg) end when
+  it quits or dies, or when you stop the work they do.
+- Stopping a summary no longer stops a menu action, or the reverse.
+- The light theme's accent is darker, so text on it is easier to read.
+
+### Fixed
+
+- Stopping an answer midway, or losing its connection, no longer crashes
+  GhostPen. An answer that arrives cut short is reported as an error.
+
 ## [0.5.5] - 2026-12-16
 
 ### Fixed
