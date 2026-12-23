@@ -15,6 +15,8 @@ const LibrarySource = struct {
     /// Imported as a video: it has a transcript, subtitles or frames.
     video: bool,
     topics: []const topics.Topic,
+    /// The collection it was first saved to: where running it again saves.
+    collection: []const u8,
 };
 
 const SearchArgs = struct {
@@ -40,7 +42,10 @@ fn listSources(db: store.Store, arena: std.mem.Allocator, collection: ?i64) ![]c
     defer first.finalize();
     const timed = try db.db.prepare("SELECT EXISTS (SELECT 1 FROM evidence WHERE revision_id = ?1 AND kind IN ('transcript', 'subtitle', 'frame'))");
     defer timed.finalize();
+    const home = try db.db.prepare("SELECT c.name FROM memberships m JOIN collections c ON c.id = m.collection_id WHERE m.source_id = ?1 ORDER BY c.id LIMIT 1");
+    defer home.finalize();
     for (result, sources) |*entry, source| {
+        try home.bindInt(1, source.source_id);
         try first.bindInt(1, source.revision_id);
         try timed.bindInt(1, source.revision_id);
         entry.* = .{
@@ -48,9 +53,11 @@ fn listSources(db: store.Store, arena: std.mem.Allocator, collection: ?i64) ![]c
             .first_evidence_id = if (try first.step()) first.columnInt(0) else 0,
             .video = try timed.step() and timed.columnInt(0) != 0,
             .topics = try topics.ofSource(db.db, arena, source.source_id),
+            .collection = if (try home.step()) try arena.dupe(u8, home.columnText(0)) else store.default_collection,
         };
         first.reset();
         timed.reset();
+        home.reset();
     }
     return result;
 }
@@ -261,6 +268,7 @@ test "a source with timed passages is listed as a video, a page is not" {
     }
     const listed = try listSources(db, arena, null);
     try std.testing.expectEqual(2, listed.len);
+    for (listed) |entry| try std.testing.expectEqualStrings(store.default_collection, entry.collection);
     for (listed) |entry|
         try std.testing.expectEqual(std.mem.endsWith(u8, entry.source.final_url, "/video"), entry.video);
 }

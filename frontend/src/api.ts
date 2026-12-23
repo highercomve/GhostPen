@@ -780,6 +780,7 @@ export interface ResearchSource {
   source: {
     source_id: number;
     title: string;
+    canonical_url: string;
     final_url: string;
     revision_id: number;
     captured_at: number;
@@ -788,6 +789,8 @@ export interface ResearchSource {
   first_evidence_id: number;
   video: boolean;
   topics: ResearchTopic[];
+  /** Where running it again saves. */
+  collection: string;
 }
 export interface ResearchTopic { id: number; name: string; sources: number }
 export interface ResearchTopicsProgress { source_id: number; stage: "finding" | "done" | "failed"; message: string | null }
@@ -911,8 +914,8 @@ export const researchDescribeMissing = (source_id?: number) =>
   invoke<{ described: number; skipped: number; first_evidence_id: number | null; skipped_images: ResearchPublished["skipped_images"] | null }>("research_describe_missing", { source_id });
 export const researchAddUrl = (url: string, collection: string, job_id: string) =>
   invoke<ResearchPublished>("research_add_url", { url, collection, job_id });
-export const researchAddFile = (collection: string, job_id: string) =>
-  invoke<ResearchPublished | null>("research_add_file", { collection, job_id });
+export const researchAddFile = (collection: string, job_id: string, path: string | null = null) =>
+  invoke<ResearchPublished | null>("research_add_file", { path, collection, job_id });
 export const researchGrant = (collection: string) => invoke<void>("research_grant", { collection });
 export const researchRevoke = (collection: string) => invoke<void>("research_revoke", { collection });
 export const researchMcpCommand = (collection: string) =>

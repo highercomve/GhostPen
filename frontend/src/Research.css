@@ -104,6 +104,10 @@
 .research-topic-failed { font-size: 12px; color: var(--danger); }
 .research-topic-edit input { flex: 1; min-width: 0; }
 
+.research-again { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin: 0 24px 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-soft); font-size: 13px; }
+.research-again p { flex: 1 1 320px; margin: 0; line-height: 1.5; }
+.research-again .checkbox { display: flex; align-items: center; gap: 8px; margin: 0; }
+
 /* The reader: a meeting's reading column, with pictures. */
 .research-back { display: inline-block; margin-bottom: 6px; font-size: 13px; text-decoration: none; }
 .research-workspace .mt-line { padding-block: 6px; }

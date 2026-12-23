@@ -369,8 +369,8 @@ export default function Research() {
         update({ stage: job.input === null ? "choosing" : "reading" });
         try {
           await listenForProgress();
-          const saved = job.input === null
-            ? await researchAddFile(job.collection, job.id)
+          const saved = job.input === null || !/^https?:/i.test(job.input)
+            ? await researchAddFile(job.collection, job.id, job.input)
             : await researchAddUrl(job.input, job.collection, job.id);
           if (!saved) {
             setJobs((all) => all.filter(({ id }) => id !== job.id));
@@ -397,6 +397,12 @@ export default function Research() {
     listenForProgress().then(() => importVideo(job.id, saveTo, request, update)).then((started) => {
       if (!started) setJobs((all) => all.filter(({ id }) => id !== job.id));
     }).catch((err) => update({ stage: "failed", detail: message(err) }));
+  }
+
+  /** Import a saved source again: its new version takes the old one's place once it is saved. */
+  function rerun({ source, video, collection: saveTo }: ResearchSource, describe: boolean) {
+    const input = source.canonical_url.replace(/^file:\/\//, "");
+    if (video) startVideo({ input, describe, confirmed: true }, saveTo); else start([input], saveTo);
   }
 
   function copy(text: string, label: string) {
@@ -650,7 +656,8 @@ export default function Research() {
       {view === "ask" && <ResearchChat source={null} copy={copy} error={setError} open={(id) => void openEvidence(id, "ask")} />}
       {view === "reader" && (!evidence ? <section className="research-pane"><p className="mt-empty" role="status">
         {reading ? "Loading source…" : "This passage is unavailable."}</p></section>
-        : <ResearchReader evidence={evidence} source={readSource} copy={copy}
+        : <ResearchReader evidence={evidence} source={readSource} copy={copy} rerun={rerun}
+          running={jobs.some((job) => !jobFinished(job.stage) && !!job.input && job.input === readSource?.source.canonical_url.replace(/^file:\/\//, ""))}
           topics={<SourceTopics source={evidence.citation.source_id} topics={readSource?.topics ?? []} all={topics} filter={topicFilter}
             show={setTopicFilter} changed={topicChanged} error={setError} />} launch={launch}
           select={(id) => void selectPassage(id)} describing={describing} describe={() => void describeMissing(evidence.citation.source_id)} error={setError}

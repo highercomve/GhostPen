@@ -10,6 +10,8 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
   suggests a few topics for the source. Add, remove, rename, merge or
   delete them, and filter the library and search by one. Turn the
   suggestions off in Research settings.
+- Run again, on a saved source: import it anew, for example to get more
+  frames. The new version takes the old one's place once it is saved.
 
 ### Changed
 

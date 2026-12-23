@@ -107,10 +107,13 @@ function speakerShares(blocks: ResearchBlock[]) {
 }
 
 /** A whole saved source, with the opened passage marked and ready to cite. */
-export default function ResearchReader({ evidence, source, topics, back, copy, launch, select, describing, describe, error }: {
+export default function ResearchReader({ evidence, source, topics, rerun, running, back, copy, launch, select, describing, describe, error }: {
   evidence: ResearchEvidence;
   source?: ResearchSource;
   topics: ReactNode;
+  rerun: (source: ResearchSource, describe: boolean) => void;
+  /** This source is being imported now. */
+  running: boolean;
   back: ReactNode;
   copy: (text: string, label: string) => void;
   launch: (url: string) => void;
@@ -122,6 +125,8 @@ export default function ResearchReader({ evidence, source, topics, back, copy, l
   const c = evidence.citation;
   const [tab, setTab] = useState<"all" | "text" | "pictures" | "chat">("all");
   const [find, setFind] = useState("");
+  /** The question before running it again, and whether to describe frames. */
+  const [again, setAgain] = useState<{ describe: boolean } | null>(null);
   const [at, setAt] = useState(-1);
   /** A passage the chat cited, to bring into view once the text is back. */
   const goTo = useRef<number | null>(null);
@@ -242,11 +247,22 @@ export default function ResearchReader({ evidence, source, topics, back, copy, l
       <div className="mt-actions">
         {evidence.current && !timed && <button className="mt-btn" disabled={describing} onClick={describe}>
           {describing ? "Describing images…" : "Describe missing images"}</button>}
+        {source && evidence.current && <button className="mt-btn" disabled={running} aria-expanded={!!again}
+          title="Import this source again" onClick={() => setAgain(again ? null : { describe: pictures > 0 })}>{running ? "Running…" : "Run again"}</button>}
         <button className="mt-btn" onClick={copyAll}>Copy text</button>
         {web && <button className="mt-btn" title={c.final_url} onClick={() => launch(url)}
           onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); launch(url); } }}>Open original ↗</button>}
       </div>
     </header>
+    {again && source && !running && <div className="research-again" role="group" aria-label="Run this source again">
+      <p>{source.video
+        ? `${web ? "Downloads" : "Reads"} the video again and makes a new transcript${again.describe ? " and new frames" : ", without frames"}. This can take several minutes.`
+        : "Reads the page again and describes its pictures."} What you have now stays until the new version is saved. Topics and chats are kept.</p>
+      {source.video && <label className="checkbox"><input type="checkbox" checked={again.describe}
+        onChange={(event) => setAgain({ describe: event.target.checked })} /> Describe frames</label>}
+      <button autoFocus className="btn small primary" onClick={() => { setAgain(null); rerun(source, again.describe); }}>Run again</button>
+      <button className="btn small" onClick={() => setAgain(null)}>Cancel</button>
+    </div>}
     {shares.length > 1 && <div className="mt-speakers-wrap"><div className="mt-share">
       <div className="mt-share-top"><span className="mt-share-caption">Share of speech</span>
         <div className="mt-share-bar" role="img" aria-label={`Share of speech: ${shares.map(({ name, share }) => `${name} ${share}%`).join(", ")}`}>
