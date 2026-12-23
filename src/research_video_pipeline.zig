@@ -156,51 +156,208 @@ fn transcript(run: Run, input: ffmpeg.Input, skipped: *std.ArrayList([]const u8)
 /// How the frames of one import went.
 const FrameCount = struct { missed: usize = 0, refused: usize = 0, why_refused: []const u8 = "" };
 
+/// Do `work.one(i)` for every `i` under `count`, on up to `at_once` threads
+/// (this one is one of them). Returns when all have ended.
+fn forEach(work: anytype, count: usize, at_once: usize) void {
+    const Worker = struct {
+        fn run(shared: @TypeOf(work), next: *std.atomic.Value(usize), n: usize) void {
+            while (true) {
+                const i = next.fetchAdd(1, .monotonic);
+                if (i >= n) return;
+                shared.one(i);
+            }
+        }
+    };
+    var next: std.atomic.Value(usize) = .init(0);
+    var threads: [max_at_once]std.Thread = undefined;
+    var started: usize = 0;
+    const extra = @min(at_once, count, max_at_once) -| 1;
+    while (started < extra) : (started += 1) {
+        // Fewer threads only make it slower.
+        threads[started] = std.Thread.spawn(.{}, Worker.run, .{ work, &next, count }) catch break;
+    }
+    Worker.run(work, &next, count);
+    for (threads[0..started]) |thread| thread.join();
+}
+
+const max_at_once = 8;
+
+/// What the threads of one step share: the first failure ends it.
+const Shared = struct {
+    run: Run,
+    mutex: std.Io.Mutex = .init,
+    failed: ?Error = null,
+    diag: Diag = .{},
+    ended: std.atomic.Value(bool) = .init(false),
+
+    fn fail(self: *Shared, err: Error, diag: Diag) void {
+        self.mutex.lockUncancelable(self.run.io);
+        defer self.mutex.unlock(self.run.io);
+        if (self.failed == null) {
+            self.failed = err;
+            self.diag = diag;
+        }
+        self.ended.store(true, .release);
+    }
+
+    /// The step's failure, once its threads have ended.
+    fn result(self: *Shared) Error!void {
+        if (self.run.cancelled()) return self.run.stopped();
+        const err = self.failed orelse return;
+        self.run.diag.* = self.diag;
+        return err;
+    }
+};
+
+fn stagedFrame(arena: std.mem.Allocator, dir: []const u8, ms: u64) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}{c}{d}.jpg", .{ dir, std.fs.path.sep, ms });
+}
+
+const Grabbing = struct {
+    shared: Shared,
+    input: ffmpeg.Input,
+    dir: []const u8,
+    times: []const u64,
+    /// Per time: what the frame looks like; null = ffmpeg made none.
+    looks: []?ffmpeg.Look,
+
+    fn one(self: *Grabbing, i: usize) void {
+        if (self.shared.ended.load(.acquire)) return;
+        var diag: Diag = .{};
+        var run = self.shared.run;
+        run.diag = &diag;
+        self.looks[i] = grab(run, self.input, self.dir, self.times[i]) catch |err| return self.shared.fail(err, diag);
+    }
+
+    fn grab(run: Run, input: ffmpeg.Input, dir: []const u8, ms: u64) Error!?ffmpeg.Look {
+        return ffmpeg.grabFrame(run, input, ms, try stagedFrame(run.arena, dir, ms));
+    }
+};
+
+/// Grab the video's frames into `dir`; the times of those worth describing
+/// (one that looks like a frame just before it is deleted again).
+fn grabFrames(run: Run, input: ffmpeg.Input, dir: []const u8, count: *FrameCount) Error![]const ffmpeg.Grab {
+    const arena = run.arena;
+    const times = try ffmpeg.selectFrames(arena, try ffmpeg.findChanges(run, input), input.media.duration_ms);
+    std.debug.assert(times.len <= max_frames);
+    const looks = try arena.alloc(?ffmpeg.Look, times.len);
+    @memset(looks, null);
+    var grabbing: Grabbing = .{ .shared = .{ .run = run }, .input = input, .dir = dir, .times = times, .looks = looks };
+    forEach(&grabbing, times.len, types.grabs_at_once);
+    try grabbing.shared.result();
+    var kept: std.ArrayList(ffmpeg.Grab) = .empty;
+    for (times, looks) |ms, look| {
+        const seen: ?ffmpeg.Grab = if (look) |l| .{ .ms = ms, .look = l } else null;
+        if (seen) |frame| if (!ffmpeg.seenBefore(kept.items, frame)) {
+            try kept.append(arena, frame);
+            continue;
+        };
+        if (seen == null) count.missed += 1;
+        std.Io.Dir.cwd().deleteFile(run.io, try stagedFrame(arena, dir, ms)) catch {};
+    }
+    return kept.items;
+}
+
+const Describing = struct {
+    shared: Shared,
+    dir: []const u8,
+    hint: []const u8,
+    frames: []const ffmpeg.Grab,
+    /// Per frame: its description; null = there is none.
+    described: []?publishing.Frame,
+    // Under `shared.mutex`:
+    begun: usize = 0,
+    any: bool = false,
+    refused_in_a_row: usize = 0,
+    count: *FrameCount,
+
+    fn one(self: *Describing, i: usize) void {
+        const run = self.shared.run;
+        const staged = stagedFrame(run.arena, self.dir, self.frames[i].ms) catch |err| return self.shared.fail(err, .{});
+        if (self.begin()) self.described[i] = self.describe(staged, self.frames[i].ms) catch |err| return self.shared.fail(err, .{});
+        if (self.described[i] == null) std.Io.Dir.cwd().deleteFile(run.io, staged) catch {};
+    }
+
+    /// False when the step is over (cancelled, or the model is gone).
+    fn begin(self: *Describing) bool {
+        const run = self.shared.run;
+        if (self.shared.ended.load(.acquire) or run.cancelled()) return false;
+        self.shared.mutex.lockUncancelable(run.io);
+        defer self.shared.mutex.unlock(run.io);
+        self.begun += 1;
+        run.opts.sink.emit(.{ .stage = .describing, .index = self.begun, .total = self.frames.len });
+        return true;
+    }
+
+    fn describe(self: *Describing, staged: []const u8, ms: u64) error{OutOfMemory}!?publishing.Frame {
+        const run = self.shared.run;
+        const engines = run.engines;
+        const picture = std.Io.Dir.cwd().readFileAlloc(run.io, staged, run.gpa, .limited(types.max_frame_bytes)) catch {
+            self.note(.missed);
+            return null;
+        };
+        defer run.gpa.free(picture);
+        var why: []const u8 = "";
+        const text = engines.describeFn.?(engines.ctx, run.arena, picture, self.hint, &why) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EngineFailed => {
+                self.note(.{ .refused = if (why.len > 0) why else "the vision model failed" });
+                return null;
+            },
+        };
+        self.note(.described);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(picture, &digest, .{});
+        return .{ .ms = ms, .text = text, .sha = std.fmt.bytesToHex(digest, .lower) };
+    }
+
+    const Outcome = union(enum) { described, missed, refused: []const u8 };
+
+    fn note(self: *Describing, outcome: Outcome) void {
+        self.shared.mutex.lockUncancelable(self.shared.run.io);
+        defer self.shared.mutex.unlock(self.shared.run.io);
+        switch (outcome) {
+            .described => {
+                self.any = true;
+                self.refused_in_a_row = 0;
+            },
+            .missed => self.count.missed += 1,
+            .refused => |why| {
+                self.count.refused += 1;
+                self.count.why_refused = why;
+                self.refused_in_a_row += 1;
+                // The model isn't there, or is gone: don't try hundreds of times.
+                if (!self.any or self.refused_in_a_row >= types.max_refused_in_a_row) self.shared.ended.store(true, .release);
+            },
+        }
+    }
+};
+
 /// Sample the video's frames and describe each with the vision model. The
 /// JPEGs stay in the job's `frames` folder until the revision is published.
 fn describeFrames(run: Run, input: ffmpeg.Input, title: []const u8) Error!Frames {
-    const io = run.io;
     const arena = run.arena;
-    const describe = run.engines.describeFn orelse return .{ .skipped = try arena.dupe([]const u8, &.{run.engines.no_vision_reason}) };
-    const times = try ffmpeg.selectFrames(arena, try ffmpeg.sceneTimes(run, input), input.media.duration_ms);
-    std.debug.assert(times.len <= max_frames);
+    if (run.engines.describeFn == null) return .{ .skipped = try arena.dupe([]const u8, &.{run.engines.no_vision_reason}) };
     const dir = try std.fs.path.join(arena, &.{ input.job_dir, publishing.staged_frames });
-    std.Io.Dir.cwd().createDirPath(io, dir) catch return run.fail(.failed, "The import's working folder couldn't be written.");
-    var described: std.ArrayList(publishing.Frame) = .empty;
+    std.Io.Dir.cwd().createDirPath(run.io, dir) catch return run.fail(.failed, "The import's working folder couldn't be written.");
     var count: FrameCount = .{};
-    const hint = try std.fmt.allocPrint(arena, "a frame of the video \"{s}\"", .{title});
-    for (times, 0..) |ms, i| {
-        if (run.cancelled()) return run.stopped();
-        run.opts.sink.emit(.{ .stage = .describing, .index = i + 1, .total = times.len });
-        const staged = try std.fmt.allocPrint(arena, "{s}{c}{d}.jpg", .{ dir, std.fs.path.sep, ms });
-        const jpeg = if (try ffmpeg.grabFrame(run, input, ms, staged))
-            std.Io.Dir.cwd().readFileAlloc(io, staged, arena, .limited(types.max_image_bytes)) catch null
-        else
-            null;
-        const picture = jpeg orelse {
-            count.missed += 1;
-            std.Io.Dir.cwd().deleteFile(io, staged) catch {};
-            continue;
-        };
-        var why: []const u8 = "";
-        const text = describe(run.engines.ctx, arena, picture, hint, &why) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EngineFailed => {
-                // A cancel that came while the model worked is a cancel.
-                if (run.cancelled()) return run.stopped();
-                count.refused += 1;
-                count.why_refused = if (why.len > 0) why else "the vision model failed";
-                std.Io.Dir.cwd().deleteFile(io, staged) catch {};
-                // Nothing described yet: the model isn't there, don't try 40 times.
-                if (described.items.len == 0) break;
-                continue;
-            },
-        };
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(picture, &digest, .{});
-        try described.append(arena, .{ .ms = ms, .text = text, .sha = std.fmt.bytesToHex(digest, .lower) });
-    }
-    return .{ .described = described.items, .sampled = times.len, .skipped = try framesSkipped(arena, count, times.len, described.items.len) };
+    const frames = try grabFrames(run, input, dir, &count);
+    const sampled = frames.len + count.missed;
+    const results = try arena.alloc(?publishing.Frame, frames.len);
+    @memset(results, null);
+    var describing: Describing = .{
+        .shared = .{ .run = run },
+        .dir = dir,
+        .hint = try std.fmt.allocPrint(arena, "a frame of the video \"{s}\"", .{title}),
+        .frames = frames,
+        .described = results,
+        .count = &count,
+    };
+    forEach(&describing, frames.len, run.engines.describe_at_once);
+    try describing.shared.result();
+    var described: std.ArrayList(publishing.Frame) = .empty;
+    for (results) |result| if (result) |frame| try described.append(arena, frame);
+    return .{ .described = described.items, .sampled = sampled, .skipped = try framesSkipped(arena, count, sampled, described.items.len) };
 }
 
 /// Why frames are missing, for the import's record.
@@ -427,4 +584,85 @@ test "mergeTurns: one speaker's segments join until 30 s; a new speaker starts a
     try testing.expectEqual(@as(u64, 41_000), turns[3].start_ms);
     for (turns) |turn| try testing.expect(turn.end_ms - turn.start_ms <= max_turn_ms);
     try testing.expectEqual(@as(usize, 0), (try mergeTurns(a, &.{}, max_turn_ms)).len);
+}
+
+test "frames described on several threads keep their order; a model that is gone ends the step" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const Model = struct {
+        asked: std.atomic.Value(usize) = .init(0),
+        busy: std.atomic.Value(usize) = .init(0),
+        most: std.atomic.Value(usize) = .init(0),
+        works_for: usize,
+
+        fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, jpeg: []const u8, _: []const u8, why: *[]const u8) types.EngineError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.most.fetchMax(self.busy.fetchAdd(1, .acq_rel) + 1, .acq_rel);
+            defer _ = self.busy.fetchSub(1, .acq_rel);
+            // Later frames are answered sooner.
+            testing.io.sleep(.fromMilliseconds(if (jpeg[0] % 2 == 0) 20 else 5), .awake) catch {};
+            if (self.asked.fetchAdd(1, .acq_rel) >= self.works_for) {
+                why.* = "gone";
+                return error.EngineFailed;
+            }
+            return std.fmt.allocPrint(arena, "picture {d}", .{jpeg[0]});
+        }
+    };
+    const frames = try a.alloc(ffmpeg.Grab, 40);
+    const env = std.process.Environ.Map.init(a);
+    for ([_]struct { works_for: usize, at_once: usize }{
+        .{ .works_for = 1000, .at_once = 4 },
+        .{ .works_for = 10, .at_once = 4 },
+        .{ .works_for = 0, .at_once = 1 },
+    }) |case| {
+        for (frames, 0..) |*frame, i| {
+            frame.* = .{ .ms = i * 5_000, .look = 0 };
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try stagedFrame(a, dir, frame.ms), .data = &.{@intCast(i)} });
+        }
+        var model: Model = .{ .works_for = case.works_for };
+        var diag: Diag = .{};
+        var count: FrameCount = .{};
+        const results = try a.alloc(?publishing.Frame, frames.len);
+        @memset(results, null);
+        var describing: Describing = .{
+            .shared = .{ .run = .{
+                .io = io,
+                .gpa = testing.allocator,
+                .arena = a,
+                .engines = .{ .ctx = &model, .transcribeFn = null, .describeFn = Model.describe },
+                .opts = .{ .db_path = "", .input = "", .env = &env },
+                .diag = &diag,
+            } },
+            .dir = dir,
+            .hint = "",
+            .frames = frames,
+            .described = results,
+            .count = &count,
+        };
+        forEach(&describing, frames.len, case.at_once);
+        try describing.shared.result();
+        try testing.expect(model.most.load(.acquire) <= case.at_once);
+        const asked = model.asked.load(.acquire);
+        if (case.works_for >= frames.len) {
+            try testing.expect(model.most.load(.acquire) > 1);
+            try testing.expectEqual(frames.len, asked);
+            for (results, 0..) |frame, i| try testing.expectEqualStrings(try std.fmt.allocPrint(a, "picture {d}", .{i}), frame.?.text);
+        } else {
+            // Up to one request per other thread was already on its way.
+            const patience = if (case.works_for == 0) 1 else types.max_refused_in_a_row;
+            try testing.expect(asked <= case.works_for + patience + case.at_once - 1);
+            try testing.expectEqualStrings("gone", count.why_refused);
+        }
+        // Only a described frame keeps its picture.
+        for (results, frames) |result, frame| {
+            const there = if (std.Io.Dir.cwd().access(io, try stagedFrame(a, dir, frame.ms), .{})) true else |_| false;
+            try testing.expectEqual(result != null, there);
+        }
+    }
 }

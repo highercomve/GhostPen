@@ -11,7 +11,6 @@ const indexing = @import("research_ui_index.zig");
 const settings = @import("research_ui_settings.zig");
 const images = @import("research_images.zig");
 const vision = @import("research_vision.zig");
-const video_types = @import("research_video_types.zig");
 
 /// A video import's progress: the pipeline's stages, then `saved` (the
 /// revision is published; embedding follows on `research-progress`) or `failed`.
@@ -374,7 +373,7 @@ pub const Commands = struct {
     pub fn research_frame_file(arena: std.mem.Allocator, args: struct { media: []const u8 }) !?[]const u8 {
         const db_path = try app.databasePath(arena);
         const path = (try video.mediaPath(arena, std.fs.path.dirname(db_path) orelse return null, args.media)) orelse return null;
-        const bytes = std.Io.Dir.cwd().readFileAlloc(app.io(), path, arena, .limited(video_types.max_image_bytes)) catch |err| switch (err) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(app.io(), path, arena, .limited(vision.max_image_bytes)) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };

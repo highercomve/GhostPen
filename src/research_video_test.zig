@@ -116,7 +116,7 @@ const Rig = struct {
 
     fn frameBytes(rig: Rig, a: std.mem.Allocator, media: []const u8) ![]const u8 {
         const path = (try mediaPath(a, rig.research, media)) orelse return error.TestUnexpectedResult;
-        return std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(types.max_image_bytes));
+        return std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(types.max_frame_bytes));
     }
 
     fn currentRevision(rig: Rig, source_id: i64) !i64 {
@@ -342,6 +342,45 @@ test "addVideo refuses links that aren't a YouTube video before anything runs" {
         try testing.expectEqual(Failure.bad_input, diag.failure);
     }
     try testing.expectEqual(@as(usize, 0), fakes.units);
+}
+
+test "frames follow the shots, are saved small, and a shot that comes back is not described again (needs ffmpeg)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rig = (try Rig.init(a, &tmp)) orelse return error.SkipZigTest;
+    const clip = try std.fs.path.join(a, &.{ rig.root, "bars.mp4" });
+    const made = try tool.runTool(testing.io, a, &.{
+        rig.tools.ffmpeg,  "-nostdin",       "-loglevel", "error",
+        "-f",              "lavfi",          "-i",        "smptebars=duration=8:size=1280x720:rate=5",
+        "-f",              "lavfi",          "-i",        "rgbtestsrc=duration=8:size=1280x720:rate=5",
+        "-f",              "lavfi",          "-i",        "smptebars=duration=8:size=1280x720:rate=5",
+        "-filter_complex", "concat=n=3:v=1", "-pix_fmt",  "yuv420p",
+        clip,
+    }, null, .{ .timeout_ms = 60_000 }, null);
+    try testing.expect(made.ok);
+    var fakes: Fakes = .{};
+    var diag: Diag = .{};
+    const added = try addVideo(testing.io, testing.allocator, a, fakes.engines(), .{ .db_path = rig.db_path, .input = clip, .env = &rig.env }, &diag);
+    // Bars, the other picture at its cut; the bars again are skipped.
+    try testing.expectEqual(@as(usize, 2), added.frames_described);
+    const media = try rig.frameMedia(a, added.published.revision_id);
+    try testing.expectEqual(@as(usize, 2), media.len);
+    try testing.expect(std.mem.endsWith(u8, media[0], "/1000.jpg"));
+    try testing.expect(std.mem.endsWith(u8, media[1], "/8400.jpg"));
+    const size = @import("research_vision.zig").dimensions(try rig.frameBytes(a, media[0]), "image/jpeg").?;
+    try testing.expectEqual(@as(u32, 768), size.width);
+    try testing.expectEqual(@as(u32, 432), size.height);
+    // The skipped frame left no file behind.
+    const folder = std.fs.path.dirname((try mediaPath(a, rig.research, media[0])).?).?;
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, folder, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var files: usize = 0;
+    while (try it.next(testing.io)) |_| files += 1;
+    try testing.expectEqual(@as(usize, 2), files);
 }
 
 test "two clips with the same transcript keep their own frames; the same clip again is the same revision" {

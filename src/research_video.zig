@@ -127,10 +127,17 @@ pub const Real = struct {
             .no_speech_reason = "the speech model isn't downloaded (download it in Settings)",
             .diarizeFn = if (self.diarizer != null) diarize else null,
             .describeFn = if (self.vision_profile != null) describe else null,
+            .describe_at_once = if (self.vision_profile) |profile| describeAtOnce(profile) else 1,
             .whisper_model = self.whisper_model,
             .vision_model = if (self.vision_profile) |profile| profile.model else "",
             .no_vision_reason = self.no_vision_reason,
         };
+    }
+
+    /// A server answers several requests at once, or queues them; this
+    /// computer's own model takes one at a time.
+    fn describeAtOnce(profile: vision.Profile) usize {
+        return if (profile.isLocal() or profile.isSystem()) 1 else 4;
     }
 
     /// One unit through the whisper runner. With a cancel flag the runner

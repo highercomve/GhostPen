@@ -21,6 +21,8 @@ pub const RunLimits = struct {
     watch_dir: ?[]const u8 = null,
     max_dir_bytes: u64 = 0,
     stdout_limit: usize = 4 * 1024 * 1024,
+    /// The tool prints bytes, not lines of text.
+    raw_stdout: bool = false,
     /// Where the tool runs; null = where GhostPen does.
     cwd: ?[]const u8 = null,
 };
@@ -47,6 +49,8 @@ const Stream = struct {
     keep_tail: bool,
     lines: ?LineSink,
     lines_mutex: *std.Io.Mutex,
+    /// Bytes, not lines: kept as they come, up to the limit.
+    raw: bool = false,
     out: std.ArrayList(u8) = .empty,
 
     const gpa = std.heap.smp_allocator;
@@ -55,6 +59,12 @@ const Stream = struct {
         var buf: [16 * 1024]u8 = undefined;
         var r = s.file.readerStreaming(s.io, &buf);
         // Bounded by the child's life: the watchdog ends it.
+        var chunk: [1024]u8 = undefined;
+        while (s.raw) {
+            const n = r.interface.readSliceShort(&chunk) catch return;
+            if (n == 0) return;
+            s.out.appendSlice(gpa, chunk[0..@min(n, s.limit - s.out.items.len)]) catch return;
+        }
         while (true) {
             const line = r.interface.takeDelimiter('\n') catch |err| switch (err) {
                 error.StreamTooLong => {
@@ -181,7 +191,7 @@ pub fn runTool(
     const child = &tree.child;
     var watch: Watch = .{ .io = io, .tree = tree.stop_handle, .limits = limits };
     var lines_mutex: std.Io.Mutex = .init;
-    var out: Stream = .{ .io = io, .file = child.stdout.?, .limit = limits.stdout_limit, .keep_tail = false, .lines = lines, .lines_mutex = &lines_mutex };
+    var out: Stream = .{ .io = io, .file = child.stdout.?, .limit = limits.stdout_limit, .raw = limits.raw_stdout, .keep_tail = false, .lines = lines, .lines_mutex = &lines_mutex };
     var err: Stream = .{ .io = io, .file = child.stderr.?, .limit = 64 * 1024, .keep_tail = true, .lines = lines, .lines_mutex = &lines_mutex };
     defer out.out.deinit(Stream.gpa);
     defer err.out.deinit(Stream.gpa);

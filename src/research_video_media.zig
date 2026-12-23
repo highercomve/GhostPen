@@ -182,6 +182,7 @@ pub fn probe(run: Run, tools: Ffmpeg, path: []const u8) Error!Media {
 const Pass = struct {
     timeout_ms: u64,
     job_dir: ?[]const u8 = null,
+    raw_stdout: bool = false,
 };
 
 /// Run one ffmpeg pass to its end. A cancel, and a pass stopped for what
@@ -190,6 +191,7 @@ fn ffmpegRun(run: Run, argv: []const []const u8, pass: Pass) Error!tool.RunResul
     const ran = try runFf(run, "ffmpeg", argv, .{
         .timeout_ms = pass.timeout_ms,
         .stdout_limit = 8 * 1024 * 1024,
+        .raw_stdout = pass.raw_stdout,
         .watch_dir = pass.job_dir,
         // Beside a download of at most the job's budget.
         .max_dir_bytes = run.opts.max_job_bytes +| types.max_work_bytes,
@@ -235,44 +237,72 @@ pub fn extractAudio(run: Run, input: Input, out: []const u8) Error!void {
 
 // ---- frames ----------------------------------------------------------------------------
 
-/// The times (ms) in ffmpeg's `metadata=print` output: one `pts_time:` per
-/// selected frame.
-pub fn parseSceneTimes(arena: std.mem.Allocator, output: []const u8) error{OutOfMemory}![]u64 {
-    const mark = "pts_time:";
-    var times: std.ArrayList(u64) = .empty;
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, output, from, mark)) |at| {
-        const start = at + mark.len;
-        const end = std.mem.indexOfAnyPos(u8, output, start, " \t\r\n") orelse output.len;
-        from = end;
-        const seconds = std.fmt.parseFloat(f64, output[start..end]) catch continue;
-        if (seconds >= 0 and seconds < 1e9) try times.append(arena, @intFromFloat(seconds * 1000));
+/// What one pass over the picture found, in ms.
+pub const Changes = struct {
+    /// A new shot starts.
+    cuts: []const u64 = &.{},
+    /// The picture had drifted far enough from the last cut or drift.
+    drifts: []const u64 = &.{},
+};
+
+/// The changes in ffmpeg's `metadata=print` output: a `pts_time:` line and
+/// a `lavfi.scene_score=` line per frame looked at.
+pub fn parseChanges(arena: std.mem.Allocator, output: []const u8) error{OutOfMemory}!Changes {
+    var cuts: std.ArrayList(u64) = .empty;
+    var drifts: std.ArrayList(u64) = .empty;
+    var now: ?u64 = null;
+    var last: ?u64 = null;
+    var drift: f64 = 0;
+    var lines = std.mem.tokenizeAny(u8, output, "\r\n");
+    while (lines.next()) |line| {
+        if (numberAfter(line, "pts_time:")) |seconds| {
+            now = if (seconds >= 0 and seconds < 1e9) @intFromFloat(seconds * 1000) else null;
+            continue;
+        }
+        const score = numberAfter(line, "lavfi.scene_score=") orelse continue;
+        const t = now orelse continue;
+        if (!(score >= 0)) continue;
+        if (score > types.scene_threshold) {
+            try cuts.append(arena, t);
+        } else {
+            drift += score;
+            // Too soon after the last one: the drift is kept, not lost.
+            if (drift < types.drift_budget or t < (last orelse 0) + frame_min_gap_ms) continue;
+            try drifts.append(arena, t);
+        }
+        drift = 0;
+        last = t;
     }
-    return times.items;
+    return .{ .cuts = cuts.items, .drifts = drifts.items };
 }
 
-/// Which frames to describe: the opening one, each scene change at least
-/// `frame_min_gap_ms` after the one kept before it, one every
-/// `frame_fill_ms` of a stretch without any (as long as the next kept
-/// frame is `frame_min_gap_ms` away), and at most `max_frames` of those,
-/// evenly spread. Sorted; all inside the media.
-pub fn selectFrames(arena: std.mem.Allocator, scene_ms: []const u64, duration_ms: u64) error{OutOfMemory}![]u64 {
+fn numberAfter(line: []const u8, mark: []const u8) ?f64 {
+    const at = std.mem.indexOf(u8, line, mark) orelse return null;
+    const rest = line[at + mark.len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+    return std.fmt.parseFloat(f64, rest[0..end]) catch null;
+}
+
+/// Which frames to grab: the opening one, each cut and drift at least
+/// `frame_min_gap_ms` after the one kept before it, enough between them
+/// that no gap is longer than `frame_fill_ms`, and at most `max_frames` of
+/// those, evenly spread. Sorted; all inside the media.
+pub fn selectFrames(arena: std.mem.Allocator, changes: Changes, duration_ms: u64) error{OutOfMemory}![]u64 {
     const last_ms = duration_ms -| 100;
-    const sorted = try arena.dupe(u64, scene_ms);
-    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    const wanted = try arena.alloc(u64, changes.cuts.len + changes.drifts.len);
+    // A cut is grabbed past its transition; a drift is the picture itself.
+    for (wanted[0..changes.cuts.len], changes.cuts) |*t, cut| t.* = @min(cut + frame_settle_ms, last_ms);
+    for (wanted[changes.cuts.len..], changes.drifts) |*t, drift| t.* = @min(drift, last_ms);
+    std.mem.sort(u64, wanted, {}, std.sort.asc(u64));
     var kept: std.ArrayList(u64) = .empty;
     try kept.append(arena, @min(1000, duration_ms / 2));
-    for (sorted) |scene| {
-        const t = @min(scene + frame_settle_ms, last_ms);
-        if (t >= kept.items[kept.items.len - 1] + frame_min_gap_ms) try kept.append(arena, t);
-    }
+    for (wanted) |t| if (t >= kept.items[kept.items.len - 1] + frame_min_gap_ms) try kept.append(arena, t);
     // Long stretches without a change (a talking head, a slide).
     var filled: std.ArrayList(u64) = .empty;
     for (kept.items, 0..) |t, i| {
-        try filled.append(arena, t);
-        const next = if (i + 1 < kept.items.len) kept.items[i + 1] else duration_ms;
-        var fill = t + frame_fill_ms;
-        while (fill + frame_min_gap_ms <= next and fill <= last_ms and filled.items.len < 100_000) : (fill += frame_fill_ms) try filled.append(arena, fill);
+        const next = if (i + 1 < kept.items.len) kept.items[i + 1] else @max(duration_ms, t);
+        const parts = @max(1, std.math.divCeil(u64, next - t, frame_fill_ms) catch unreachable);
+        for (0..parts) |part| try filled.append(arena, t + (next - t) * part / parts);
     }
     if (filled.items.len <= max_frames) return filled.items;
     const spread = try arena.alloc(u64, max_frames);
@@ -280,35 +310,71 @@ pub fn selectFrames(arena: std.mem.Allocator, scene_ms: []const u64, duration_ms
     return spread;
 }
 
-/// The times of scene changes in the media's moving picture.
-pub fn sceneTimes(run: Run, input: Input) Error![]u64 {
+/// Where the media's moving picture changes, looked at four times a second.
+pub fn findChanges(run: Run, input: Input) Error!Changes {
     const argv = try std.mem.concat(run.arena, []const u8, &.{
         &.{input.tools.ffmpeg}, &ffmpeg_head,
         &.{
-            "-i",  input.path,                                                                              "-map", try std.fmt.allocPrint(run.arena, "0:{d}", .{input.media.video_stream}), "-an", "-sn", "-t", max_duration_arg,
-            "-vf", "scale=320:-2,select='gt(scene," ++ types.scene_threshold ++ ")',metadata=print:file=-", "-f",   "null",                                                                  "-",
+            "-i",  input.path,                                                                             "-map", try videoStream(run, input), "-an", "-sn", "-t", max_duration_arg,
+            "-vf", "fps=4,scale=256:-2,select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=-", "-f",   "null",                      "-",
         },
     });
     const ran = try ffmpegRun(run, argv, .{ .timeout_ms = types.pass_timeout_ms });
     if (!ran.ok) log.warn("ffmpeg scene changes: {s}", .{tool.lastLine(ran.stderr)});
-    return parseSceneTimes(run.arena, ran.stdout);
+    return parseChanges(run.arena, ran.stdout);
 }
 
-/// Grab one frame at `ms` as a JPEG at most 1280 wide; false when ffmpeg
-/// made none, or one bigger than the vision model reads.
-pub fn grabFrame(run: Run, input: Input, ms: u64, out: []const u8) Error!bool {
+fn videoStream(run: Run, input: Input) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(run.arena, "0:{d}", .{input.media.video_stream});
+}
+
+/// A frame's difference hash: the picture as 9x8 greys, one bit per pixel
+/// for "brighter than the one to its right". Alike pictures differ in few bits.
+pub const Look = u64;
+
+const look_bytes = 9 * 8;
+
+pub fn lookOf(greys: *const [look_bytes]u8) Look {
+    var look: Look = 0;
+    for (0..8) |y| for (0..8) |x| {
+        const at = y * 9 + x;
+        look = look << 1 | @intFromBool(greys[at] > greys[at + 1]);
+    };
+    return look;
+}
+
+/// A sampled frame: its time and what it looks like.
+pub const Grab = struct { ms: u64, look: Look };
+
+/// Whether `grab` looks like one of `kept` (sorted by time) from the
+/// `same_window_ms` before it.
+pub fn seenBefore(kept: []const Grab, grab: Grab) bool {
+    var i = kept.len;
+    while (i > 0) {
+        i -= 1;
+        if (grab.ms - kept[i].ms >= types.same_window_ms) return false;
+        if (@popCount(kept[i].look ^ grab.look) <= types.same_look_bits) return true;
+    }
+    return false;
+}
+
+const frame_scale = std.fmt.comptimePrint("scale='if(gt(iw,ih),min({0d},iw),-2)':'if(gt(iw,ih),-2,min({0d},ih))'", .{types.frame_long_side});
+
+/// Save the frame at `ms` as a JPEG of at most `frame_long_side` and tell
+/// what it looks like; null when ffmpeg made none, or too big a one.
+pub fn grabFrame(run: Run, input: Input, ms: u64, out: []const u8) Error!?Look {
     const at = try std.fmt.allocPrint(run.arena, "{d}.{d:0>3}", .{ ms / 1000, ms % 1000 });
+    const stream = try videoStream(run, input);
     const argv = try std.mem.concat(run.arena, []const u8, &.{
-        &.{input.tools.ffmpeg}, &ffmpeg_head,
-        &.{
-            "-ss", at,                        "-i",   input.path, "-map", try std.fmt.allocPrint(run.arena, "0:{d}", .{input.media.video_stream}), "-frames:v", "1",
-            "-vf", "scale='min(1280,iw)':-2", "-q:v", "4",        "-fs",  std.fmt.comptimePrint("{d}", .{types.max_image_bytes}),                  "-y",        out,
-        },
+        &.{input.tools.ffmpeg},                                                                                        &ffmpeg_head,
+        &.{ "-ss", at, "-i", input.path },                                                                             &.{ "-map", stream, "-frames:v", "1", "-vf", frame_scale, "-q:v", "4", "-fs", std.fmt.comptimePrint("{d}", .{types.max_frame_bytes}), "-y", out },
+        &.{ "-map", stream, "-frames:v", "1", "-vf", "scale=9:8:flags=area,format=gray", "-f", "rawvideo", "pipe:1" },
     });
-    const ran = try ffmpegRun(run, argv, .{ .timeout_ms = types.frame_timeout_ms, .job_dir = input.job_dir });
-    if (!ran.ok) return false;
-    const st = std.Io.Dir.cwd().statFile(run.io, out, .{}) catch return false;
-    return st.size > 0 and st.size < types.max_image_bytes;
+    const ran = try ffmpegRun(run, argv, .{ .timeout_ms = types.frame_timeout_ms, .job_dir = input.job_dir, .raw_stdout = true });
+    if (!ran.ok or ran.stdout.len != look_bytes) return null;
+    const st = std.Io.Dir.cwd().statFile(run.io, out, .{}) catch return null;
+    if (st.size == 0 or st.size >= types.max_frame_bytes) return null;
+    return lookOf(ran.stdout[0..look_bytes]);
 }
 
 // ---- tests -----------------------------------------------------------------------------
@@ -376,35 +442,70 @@ test "parseProbe refuses absurd durations, stream counts and playlists before an
     try testing.expectEqual(Refusal.unreadable, (try parseProbe(a, "{\"streams\":[{\"codec_type\":\"subtitle\"}],\"format\":{\"duration\":\"5\"}}")).refused);
 }
 
+test "parseChanges: cuts, and drifts that add up" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const seen = try parseChanges(a,
+        \\frame:0    pts:0       pts_time:0
+        \\lavfi.scene_score=0.000000
+        \\frame:1    pts:5000    pts_time:5.000
+        \\lavfi.scene_score=0.512000
+        \\frame:2    pts:6000    pts_time:6
+        \\lavfi.scene_score=0.300000
+        \\frame:3    pts:7000    pts_time:7
+        \\lavfi.scene_score=nan
+    );
+    try testing.expectEqualSlices(u64, &.{5_000}, seen.cuts);
+    try testing.expectEqual(@as(usize, 0), seen.drifts.len);
+    // A moving camera: 0.25 a second is a drift every 4 s, never a cut.
+    var moving: std.ArrayList(u8) = .empty;
+    for (1..13) |i| try moving.print(a, "frame:{d} pts:{d} pts_time:{d}\nlavfi.scene_score=0.250000\n", .{ i, i, i });
+    const drifting = try parseChanges(a, moving.items);
+    try testing.expectEqual(@as(usize, 0), drifting.cuts.len);
+    try testing.expectEqualSlices(u64, &.{ 4_000, 8_000, 12_000 }, drifting.drifts);
+    try testing.expectEqual(@as(usize, 0), (try parseChanges(a, "")).cuts.len);
+}
+
 test "selectFrames: the opening frame, the gap, the fill and the cap" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    try testing.expectEqualSlices(u64, &.{ 5_000, 12_000, 40_000 }, try parseSceneTimes(a,
-        \\frame:0    pts:5000    pts_time:5
-        \\lavfi.scene_score=0.512
-        \\frame:1    pts:12000   pts_time:12.000
-        \\frame:2    pts:40000   pts_time:40
-    ));
-    // No scene change at all: the opening frame only.
-    try testing.expectEqualSlices(u64, &.{1000}, try selectFrames(a, &.{}, 6_000));
-    try testing.expectEqualSlices(u64, &.{250}, try selectFrames(a, &.{}, 500));
-    // Changes closer than 8 s to the frame kept before them are dropped.
-    const gapped = try selectFrames(a, &.{ 40_000, 5_000, 12_000, 13_000, 21_000, 22_000 }, 50_000);
-    try testing.expectEqualSlices(u64, &.{ 1000, 12_400, 21_400, 40_400 }, gapped);
-    // A long still stretch gets a frame a minute, to its end.
-    const still = try selectFrames(a, &.{}, 200_000);
-    try testing.expectEqualSlices(u64, &.{ 1000, 61_000, 121_000, 181_000 }, still);
-    // 60 s without a change is enough (not 90), unless the next frame is near.
-    try testing.expectEqualSlices(u64, &.{ 1000, 61_000, 70_400 }, try selectFrames(a, &.{70_000}, 75_000));
-    try testing.expectEqualSlices(u64, &.{ 1000, 65_400 }, try selectFrames(a, &.{65_000}, 68_000));
+    // No change at all: the opening frame only.
+    try testing.expectEqualSlices(u64, &.{1000}, try selectFrames(a, .{}, 6_000));
+    try testing.expectEqualSlices(u64, &.{250}, try selectFrames(a, .{}, 500));
+    try testing.expectEqualSlices(u64, &.{0}, try selectFrames(a, .{}, 0));
+    // Changes closer than 4 s to the frame kept before them are dropped;
+    // a cut is taken past its transition, a drift where it is.
+    try testing.expectEqualSlices(u64, &.{ 1000, 6_400, 11_000 }, try selectFrames(a, .{ .cuts = &.{ 7_000, 6_000, 2_000 }, .drifts = &.{11_000} }, 15_000));
+    // A long still stretch is filled evenly, to its end.
+    try testing.expectEqualSlices(u64, &.{ 1000, 11_000, 21_000 }, try selectFrames(a, .{}, 31_000));
+    try testing.expectEqualSlices(u64, &.{ 1000, 8_200, 15_400 }, try selectFrames(a, .{ .cuts = &.{15_000} }, 20_000));
     // More than the cap: evenly spread, sorted, inside the media.
-    var many: [500]u64 = undefined;
-    for (&many, 0..) |*t, i| t.* = i * 10_000;
-    const capped = try selectFrames(a, &many, 5_000_000);
+    var many: [2 * max_frames]u64 = undefined;
+    for (&many, 0..) |*t, i| t.* = i * 8_000;
+    const end = many.len * 8_000;
+    const capped = try selectFrames(a, .{ .cuts = &many }, end);
     try testing.expectEqual(max_frames, capped.len);
     for (capped[1..], capped[0 .. capped.len - 1]) |t, before| {
-        try testing.expect(t >= before + frame_min_gap_ms and t < 5_000_000);
+        try testing.expect(t >= before + frame_min_gap_ms and t < end);
     }
-    try testing.expect(capped[capped.len - 1] > 4_500_000);
+    try testing.expect(capped[capped.len - 1] > end / 10 * 9);
+}
+
+test "a frame like one just before it is seen, a different or a later one is not" {
+    var falling: [look_bytes]u8 = undefined;
+    for (&falling, 0..) |*grey, i| grey.* = @intCast(200 - i % 9);
+    var rising: [look_bytes]u8 = undefined;
+    for (&rising, 0..) |*grey, i| grey.* = @intCast(i % 9);
+    try testing.expectEqual(~@as(Look, 0), lookOf(&falling));
+    try testing.expectEqual(@as(Look, 0), lookOf(&rising));
+
+    const kept = [_]Grab{ .{ .ms = 1_000, .look = 0 }, .{ .ms = 9_000, .look = ~@as(Look, 0) } };
+    // The same shot again after a cutaway, a few bits off.
+    try testing.expect(seenBefore(&kept, .{ .ms = 15_000, .look = 0b11111 }));
+    try testing.expect(!seenBefore(&kept, .{ .ms = 15_000, .look = 0b111111 }));
+    // Long after, it is worth another look.
+    try testing.expect(!seenBefore(&kept, .{ .ms = 1_000 + types.same_window_ms, .look = 0 }));
+    try testing.expect(!seenBefore(&.{}, .{ .ms = 1_000, .look = 0 }));
 }

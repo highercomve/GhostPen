@@ -285,7 +285,7 @@ export function VideoImport({ valid, begin }: { valid: boolean; begin: (request:
       onChange={(e) => setDescribe(e.target.checked)} />
       <span>{vision ? <>Describe frames with <strong>{vision.name}</strong></> : "Describe frames"}</span></label>
     <p className="small muted">{vision
-      ? "Up to 40 frames, taken at scene changes, are described by this profile and become searchable."
+      ? "A frame is taken whenever the picture changes, and at least every 10 seconds (up to 600). Frames that look the same are skipped. This profile describes the rest, and they become searchable."
       : "Choose a vision profile in Research settings to describe frames."}</p>
     <p className="small muted">{status && !status.whisper_downloaded ? "No transcript will be made." : <>The transcript is made on this computer{status ? ` with ${status.whisper_model}` : ""}, with speakers told apart by voice.</>}
       {!fromFile && (models?.keep_media ? " The downloaded video is kept." : " The downloaded video is deleted afterwards.")}</p>

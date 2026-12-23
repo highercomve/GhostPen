@@ -2,6 +2,16 @@
 
 This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
+## [Unreleased]
+
+### Changed
+
+- Research videos get many more frames: one whenever the picture changes
+  and at least every 10 seconds, up to 600 (it was 40). Frames that look
+  the same as one from the last 30 seconds are skipped.
+- Video frames are saved at 768 pixels instead of 1280, about half the
+  space each, and a vision server is asked about four at a time.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

@@ -6,8 +6,9 @@
 const std = @import("std");
 const store = @import("research_store.zig");
 
-/// The biggest picture the vision model reads (a frame's JPEG).
-pub const max_image_bytes = @import("web_page.zig").max_image_bytes;
+/// The biggest JPEG a frame may be: far more than one of `frame_long_side`
+/// needs.
+pub const max_frame_bytes = 1024 * 1024;
 
 // ---- limits ----------------------------------------------------------------------------
 
@@ -32,7 +33,7 @@ pub const max_probe_bytes: usize = 1024 * 1024;
 pub const max_wav_bytes: u64 = max_duration_s * sample_rate * 2 + 64 * 1024;
 /// What ffmpeg may leave in a job folder beside a download: the WAV and
 /// the frames.
-pub const max_work_bytes: u64 = max_wav_bytes + max_frames * max_image_bytes;
+pub const max_work_bytes: u64 = max_wav_bytes + max_frames * max_frame_bytes;
 /// The containers ffmpeg and ffprobe may open. Playlists and scripts
 /// (HLS, DASH, concat, SDP) are left out: they name other files.
 pub const format_whitelist = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac,avi,mpegts,mpeg,asf,flv,aiff,caf,w64,amr";
@@ -46,14 +47,30 @@ pub const sample_rate = 16000;
 pub const unit_frames: u64 = sample_rate * 300;
 pub const unit_search_frames: usize = sample_rate * 15;
 
-/// ffmpeg's scene score above which a frame counts as a change.
-pub const scene_threshold = "0.3";
+/// ffmpeg's scene score above which a frame counts as a cut.
+pub const scene_threshold: f64 = 0.3;
+/// Scores below a cut add up; at this sum the picture has drifted enough
+/// for a frame (a moving camera never makes a cut).
+pub const drift_budget: f64 = 1.0;
 /// Frames closer than this to the one before are dropped.
-pub const frame_min_gap_ms: u64 = 8_000;
-/// A stretch this long with no scene change still gets a frame.
-pub const frame_fill_ms: u64 = 60_000;
-/// The most frames described per video (evenly spread when there are more).
-pub const max_frames: usize = 40;
+pub const frame_min_gap_ms: u64 = 4_000;
+/// No stretch between two sampled frames is longer than this.
+pub const frame_fill_ms: u64 = 10_000;
+/// The most frames sampled per video (evenly spread when there are more).
+pub const max_frames: usize = 600;
+/// A frame that looks like one kept less than this before it is dropped.
+/// Not longer: a slide can change its text and keep its look.
+pub const same_window_ms: u64 = 30_000;
+/// Two frames look the same when at most this many bits of their 64-bit
+/// `Look` differ.
+pub const same_look_bits = 5;
+/// The longer side of a saved frame, in pixels: enough for a vision model
+/// to read what is on screen.
+pub const frame_long_side = 768;
+/// How many ffmpeg run at once to grab frames.
+pub const grabs_at_once: usize = 4;
+/// So many frames refused in a row: the vision model is gone.
+pub const max_refused_in_a_row: usize = 5;
 /// A scene change is grabbed a little after it, past the transition.
 pub const frame_settle_ms: u64 = 400;
 /// A speaker turn is cut when it would run longer than this.
@@ -149,6 +166,9 @@ pub const Engines = struct {
     diarizeFn: ?*const fn (ctx: ?*anyopaque, arena: std.mem.Allocator, wav_path: []const u8, segs: []Seg, why: *[]const u8) EngineError!void = null,
     /// Describe one JPEG frame; null = no vision model.
     describeFn: ?*const fn (ctx: ?*anyopaque, arena: std.mem.Allocator, jpeg: []const u8, hint: []const u8, why: *[]const u8) EngineError![]const u8 = null,
+    /// How many frames `describeFn` may be asked about at the same time,
+    /// each from its own thread.
+    describe_at_once: usize = 1,
     whisper_model: []const u8 = "",
     vision_model: []const u8 = "",
     /// Why there is no describer, for the import's record.
