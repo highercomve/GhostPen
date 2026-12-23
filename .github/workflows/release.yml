@@ -235,10 +235,20 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: ${{ runner.environment != 'self-hosted' }}
+      # On the self-hosted Mac the Zig cache stays on its disk between runs
+      # (shared by every job), instead of a round trip through GitHub's cache.
+      - name: Zig cache (persistent on the self-hosted Mac)
+        if: runner.environment == 'self-hosted'
+        run: |
+          d="$HOME/.cache/zig-ci"; mkdir -p "$d"
+          echo "ZIG_GLOBAL_CACHE_DIR=$d" >> "$GITHUB_ENV"
+          echo "ZIG_LOCAL_CACHE_DIR=$d" >> "$GITHUB_ENV"
       # Zig packages (the tarballs in Zig's global cache) are kept between
       # runs, and fetched with retries: a dropped download (GitHub archives
       # sometimes close the connection) shouldn't fail a release.
       - name: Zig packages (cache)
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
