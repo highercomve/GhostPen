@@ -348,6 +348,8 @@ pub const Filter = struct {
     provenance: ?Provenance = null,
     /// Only this source's blocks.
     source_id: ?i64 = null,
+    /// Only these sources' blocks: a JSON array of ids.
+    sources_json: ?[]const u8 = null,
 };
 
 /// One search: the words, the most rows wanted and, for a hybrid search,

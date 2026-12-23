@@ -9,6 +9,7 @@ const capture = @import("research_capture.zig");
 const app = @import("research_app.zig");
 const indexing = @import("research_ui_index.zig");
 const settings = @import("research_ui_settings.zig");
+const topics = @import("research_ui_topics.zig");
 
 fn isLink(text: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(text, "http://") or std.ascii.startsWithIgnoreCase(text, "https://");
@@ -58,6 +59,7 @@ fn add(arena: std.mem.Allocator, input: []const u8, name: []const u8, job_id: []
         .stage = .embedding,
         .published = published,
     });
+    topics.afterImport(arena, db, published.source_id);
     if (builtin.is_test) return published;
     indexing.startIndex(published.collection_id, job_id) catch {
         if (job_id.len > 0) app.events.emit(.@"ghostpen://research-progress", .{

@@ -22,6 +22,7 @@ const mcp = @import("research_mcp.zig");
 const embed = @import("research_embed.zig");
 const sqlite = @import("sqlite.zig");
 const video = @import("research_video.zig");
+const topics = @import("research_topics.zig");
 const images = @import("research_images.zig");
 const whisper = @import("models.zig");
 
@@ -254,9 +255,25 @@ fn add(init: std.process.Init, gpa: std.mem.Allocator, path: [:0]const u8, args:
     std.debug.print("Described images: {d}\n", .{report.described_images});
     for (report.skipped_images) |skip| std.debug.print("Skipped image {d}: {s}\n", .{ skip.figure, skip.reason });
     // The capture is saved and searchable by keyword whatever happens next.
+    suggestTopics(init, gpa, path, db, published.source_id, host);
     const scope = (db.everything(arena) catch return 0).only(published.collection_id);
     _ = embedScope(init, gpa, db, scope);
     return 0;
+}
+
+/// The topics of a source that never had any, as the desktop app does it
+/// after an import. A failure is only said: the source is saved.
+fn suggestTopics(init: std.process.Init, gpa: std.mem.Allocator, path: [:0]const u8, db: store.Store, source_id: i64, host: Host) void {
+    const arena = init.arena.allocator();
+    if (!(topics.automatic(db, arena) catch return) or !(topics.untouched(db.db, source_id) catch return)) return;
+    const profile = (host.visionProfileFn(arena, db) catch null) orelse return;
+    var diag: @import("ai.zig").Diag = .{};
+    _ = topics.suggest(init.io, gpa, arena, path, source_id, profile, &diag) catch |err|
+        return std.debug.print("No topics: {s}\n", .{if (diag.message.len > 0) diag.message else @errorName(err)});
+    std.debug.print("Topics:", .{});
+    for (topics.ofSource(db.db, arena, source_id) catch return, 0..) |topic, i|
+        std.debug.print("{s} {s}", .{ if (i == 0) "" else ",", topic.name });
+    std.debug.print("\n", .{});
 }
 
 /// Print a video import's stages as they come (percentages every 10).
@@ -319,6 +336,7 @@ fn addVideo(init: std.process.Init, gpa: std.mem.Allocator, path: [:0]const u8, 
     for (added.skipped) |reason| std.debug.print("Left out: {s}.\n", .{reason});
     const db = openWriter(init.io, path) orelse return 0;
     defer db.close();
+    suggestTopics(init, gpa, path, db, saved.source_id, host);
     const scope = (db.everything(arena) catch return 0).only(saved.collection_id);
     _ = embedScope(init, gpa, db, scope);
     return 0;

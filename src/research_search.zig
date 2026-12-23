@@ -43,6 +43,7 @@ const keyword_where =
     \\  AND (length(?4) = 0 OR e.kind IN (SELECT value FROM json_each(nullif(?4, ''))))
     \\  AND (?6 = '' OR e.provenance = ?6)
     \\  AND (?7 = 0 OR s.id = ?7)
+    \\  AND (length(?8) = 0 OR s.id IN (SELECT value FROM json_each(nullif(?8, ''))))
     \\  AND
 ++ " " ++ in_scope ++
     \\
@@ -60,6 +61,7 @@ fn bindKeyword(q: sqlite.Stmt, arena: std.mem.Allocator, scope: Scope, bind: Key
     try q.bindInt(5, @intFromBool(bind.filter.desktop_markers));
     try q.bindText(6, if (bind.filter.provenance) |p| @tagName(p) else "");
     try q.bindInt(7, bind.filter.source_id orelse 0);
+    try q.bindText(8, bind.filter.sources_json orelse "");
 }
 
 /// A cited row as a search result, its snippet read from `snippet_col`.
@@ -208,6 +210,7 @@ fn nearestBlocks(db: sqlite.Db, arena: std.mem.Allocator, scope: Scope, nearest:
         \\  AND (length(?3) = 0 OR e.kind IN (SELECT value FROM json_each(nullif(?3, ''))))
         \\  AND (?4 = '' OR e.provenance = ?4)
         \\  AND (?5 = 0 OR s.id = ?5)
+        \\  AND (length(?6) = 0 OR s.id IN (SELECT value FROM json_each(nullif(?6, ''))))
         \\ORDER BY v.evidence_id, v.chunk
     );
     defer q.finalize();
@@ -216,6 +219,7 @@ fn nearestBlocks(db: sqlite.Db, arena: std.mem.Allocator, scope: Scope, nearest:
     try q.bindText(3, nearest.filter.kinds_json orelse "");
     try q.bindText(4, if (nearest.filter.provenance) |p| @tagName(p) else "");
     try q.bindInt(5, nearest.filter.source_id orelse 0);
+    try q.bindText(6, nearest.filter.sources_json orelse "");
 
     const row = try arena.alloc(f32, query.len);
     var scored: std.ArrayList(Fused) = .empty;

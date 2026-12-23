@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   copyText, researchAddFile, researchAddUrl, researchListCollections,
   researchEmbeddingStatus, researchEmbedPending, researchStopIndex, researchListSources, researchReadEvidence, researchSearch,
-  researchDescribeMissing,
+  researchDescribeMissing, researchTopics,
   type ResearchCollection, type ResearchEvidence,
   type ResearchEmbeddingStatus, type ResearchKind, type ResearchProgress, type ResearchPublished, type ResearchSearchMode,
-  type ResearchProvenance, type ResearchSearchResult, type ResearchSource,
+  type ResearchProvenance, type ResearchSearchResult, type ResearchSource, type ResearchTopic,
 } from "./api";
 import { listen } from "./events";
 import { Icon, type IconName } from "./icons";
@@ -17,9 +17,10 @@ import {
 import ResearchChat from "./ResearchChat";
 import ResearchReader, { figureNumber, KINDS, PROVENANCE, shortDate, sourceLabel, timestamp } from "./ResearchReader";
 import ResearchSettings, { activateTab, Card } from "./ResearchSettings";
+import { SourceTopics, TopicsPage, useTopicsProgress } from "./ResearchTopics";
 import "./Research.css";
 
-type View = "ask" | "empty" | "new" | "activity" | "search" | "reader" | "settings";
+type View = "ask" | "topics" | "empty" | "new" | "activity" | "search" | "reader" | "settings";
 type Mode = "google" | "web" | "video";
 type JobStage = "queued" | "choosing" | "reading" | "describing_images" | "saving" | "embedding" | "ready" | "keyword_only" | "failed";
 interface Job {
@@ -143,6 +144,11 @@ export default function Research() {
   const [loaded, setLoaded] = useState(false);
   const { jobs, revision } = useSyncExternalStore(subscribeActivity, getActivity, getActivity);
   const [scope, setScope] = useState<number | null>(null);
+  const [topics, setTopics] = useState<ResearchTopic[]>([]);
+  /** Only sources with this topic: in the sidebar and in Search. */
+  const [topicFilter, setTopicFilter] = useState<number | null>(null);
+  const [topicChanges, setTopicChanges] = useState(0);
+  const { done: topicsFound } = useTopicsProgress();
   const [destination, setDestination] = useState("");
   const [collectionName, setCollectionName] = useState("");
   const [topic, setTopic] = useState("");
@@ -183,7 +189,17 @@ export default function Research() {
     researchListSources(scope).then((all) => { if (active) setSources(all); })
       .catch((err) => { if (active) setError(message(err)); });
     return () => { active = false; };
-  }, [scope, revision]);
+  }, [scope, revision, topicChanges, topicsFound]);
+
+  useEffect(() => {
+    let active = true;
+    researchTopics().then((all) => {
+      if (!active) return;
+      setTopics(all);
+      setTopicFilter((id) => all.some((topic) => topic.id === id) ? id : null);
+    }).catch((err) => { if (active) setError(message(err)); });
+    return () => { active = false; };
+  }, [revision, topicChanges, topicsFound]);
 
   useEffect(() => {
     let active = true;
@@ -220,13 +236,13 @@ export default function Research() {
     setSearching(shouldSearch);
     if (!shouldSearch) return;
     const timer = window.setTimeout(() => {
-      researchSearch(query.trim(), scope, kind === "all" ? null : [kind], searchMode, provenance === "all" ? null : provenance).then((results) => {
+      researchSearch(query.trim(), scope, kind === "all" ? null : [kind], searchMode, provenance === "all" ? null : provenance, topicFilter).then((results) => {
         if (active) setSearchResult(results);
       }).catch((err) => { if (active) setSearchError(message(err)); })
         .finally(() => { if (active) setSearching(false); });
     }, 160);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [view, query, scope, kind, revision, searchMode, provenance]);
+  }, [view, query, scope, kind, revision, searchMode, provenance, topicFilter]);
 
   const hasSources = collections.some((collection) => collection.sources > 0);
   const collection = collections.find(({ name }) => destination === name)?.name ?? collectionName.trim();
@@ -398,6 +414,11 @@ export default function Research() {
       <Icon name={icon} /><span className="mt-item-title">{label}</span>{count > 0 && <span className="mt-badge">{count}</span>}
     </button>;
   const usedCollections = collections.filter(({ sources: count }) => count > 0);
+  const topicChanged = () => setTopicChanges((n) => n + 1);
+  const topicName = topics.find(({ id }) => id === topicFilter)?.name;
+  const shownSources = topicFilter === null ? sources : sources.filter((entry) => entry.topics.some(({ id }) => id === topicFilter));
+  // The ones on most sources; the rest are on the Topics page.
+  const sideTopics = [...topics].sort((a, b) => Number(b.id === topicFilter) - Number(a.id === topicFilter) || b.sources - a.sources).slice(0, 10);
   const readSource = sources.find(({ source }) => source.source_id === evidence?.citation.source_id);
 
   return <div className="meetings research-workspace">
@@ -422,9 +443,19 @@ export default function Research() {
           onClick={() => { setScope(id); go("search"); }}>
           <Icon name="folder" /><span className="mt-item-title">{name}</span><span className="research-count">{count}</span>
         </button>)}
+        {topics.length > 0 && <div className="settings-nav-group research-group">Topics
+          <button className="mt-link" aria-current={view === "topics" ? "page" : undefined} onClick={() => go("topics")}>Manage</button></div>}
+        {topics.length > 0 && <div className="research-side-topics" role="group" aria-label="Show only the sources about">
+          {sideTopics.map(({ id, name, sources: count }) => <button key={id} type="button" className={`research-topic${topicFilter === id ? " active" : ""}`}
+            aria-pressed={topicFilter === id} title={`${name}: ${count} ${count === 1 ? "source" : "sources"}`}
+            onClick={() => setTopicFilter(topicFilter === id ? null : id)}><span>{name}</span> <span className="research-count">{count}</span></button>)}
+          {topics.length > sideTopics.length && <button type="button" className="research-topic-add" onClick={() => go("topics")}>+{topics.length - sideTopics.length} more</button>}
+        </div>}
         {loaded && !hasSources && <div className="mt-empty">Nothing saved yet</div>}
-        {sources.length > 0 && <div className="settings-nav-group">{scope === null ? "Sources" : `Sources in ${collections.find(({ id }) => id === scope)?.name ?? "this collection"}`}</div>}
-        {sources.map(({ source, first_evidence_id, video }) => <button
+        {sources.length > 0 && <div className="settings-nav-group research-group"><span>{scope === null ? "Sources" : `Sources in ${collections.find(({ id }) => id === scope)?.name ?? "this collection"}`}{topicName && ` about ${topicName}`}</span>
+          {topicName && <button className="mt-link" onClick={() => setTopicFilter(null)}>Show all</button>}</div>}
+        {sources.length > 0 && shownSources.length === 0 && <div className="mt-empty">None in this collection</div>}
+        {shownSources.map(({ source, first_evidence_id, video }) => <button
           className={`mt-item${view === "reader" && evidence?.citation.source_id === source.source_id ? " active" : ""}`} key={source.source_id}
           disabled={!first_evidence_id} onClick={() => void openEvidence(first_evidence_id, "empty")}>
           <span className="mt-item-title" title={source.title}>{source.title}</span>
@@ -571,6 +602,10 @@ export default function Research() {
                 onChange={(e) => setScope(e.target.value ? Number(e.target.value) : null)}>
                 <option value="">All collections</option>{collections.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
               </select>}
+              {topics.length > 0 && <select aria-label="Topic" value={topicFilter ?? ""}
+                onChange={(e) => setTopicFilter(e.target.value ? Number(e.target.value) : null)}>
+                <option value="">All topics</option>{topics.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </select>}
               <select aria-label="Type of passage" value={kind} onChange={(e) => setKind(e.target.value as ResearchKind | "all")}>
                 <option value="all">All types</option>
                 {Object.entries(KINDS).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
@@ -597,7 +632,7 @@ export default function Research() {
           <p>Search every transcript, page and picture description you saved. A match opens at its place in the source, ready to cite.</p>
         </div>}
         {query.trim() && !searching && !searchError && hits.length === 0 && <div className="mt-placeholder">
-          <h2>No matches</h2><p>Try other words{kind !== "all" || provenance !== "all" || scope !== null ? ", or clear the filters above" : ""}.</p></div>}
+          <h2>No matches</h2><p>Try other words{kind !== "all" || provenance !== "all" || scope !== null || topicFilter !== null ? ", or clear the filters above" : ""}.</p></div>}
         <ol className="research-results">
           {hits.map(({ citation: c, kind: blockKind, ordinal, snippet, provenance: origin, start_ms, speaker }) => <li key={c.evidence_id}>
             <button type="button" className="research-hit" onClick={() => void openEvidence(c.evidence_id, "search")}>
@@ -611,10 +646,13 @@ export default function Research() {
           </li>)}
         </ol>
       </div></section>}
+      {view === "topics" && <TopicsPage topics={topics} filter={topicFilter} show={setTopicFilter} changed={topicChanged} error={setError} />}
       {view === "ask" && <ResearchChat source={null} copy={copy} error={setError} open={(id) => void openEvidence(id, "ask")} />}
       {view === "reader" && (!evidence ? <section className="research-pane"><p className="mt-empty" role="status">
         {reading ? "Loading source…" : "This passage is unavailable."}</p></section>
-        : <ResearchReader evidence={evidence} source={readSource} copy={copy} launch={launch}
+        : <ResearchReader evidence={evidence} source={readSource} copy={copy}
+          topics={<SourceTopics source={evidence.citation.source_id} topics={readSource?.topics ?? []} all={topics} filter={topicFilter}
+            show={setTopicFilter} changed={topicChanged} error={setError} />} launch={launch}
           select={(id) => void selectPassage(id)} describing={describing} describe={() => void describeMissing(evidence.citation.source_id)} error={setError}
           back={returnTo.current !== "empty" && <button className="mt-link research-back" onClick={() => go(returnTo.current)}>‹ {BACK_TO[returnTo.current] ?? "Search results"}</button>} />)}
       {view === "settings" && <ResearchSettings collections={collections} copy={copy} error={setError}

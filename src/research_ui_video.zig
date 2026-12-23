@@ -11,6 +11,7 @@ const indexing = @import("research_ui_index.zig");
 const settings = @import("research_ui_settings.zig");
 const images = @import("research_images.zig");
 const vision = @import("research_vision.zig");
+const topics = @import("research_ui_topics.zig");
 
 /// A video import's progress: the pipeline's stages, then `saved` (the
 /// revision is published; embedding follows on `research-progress`) or `failed`.
@@ -270,6 +271,7 @@ fn runVideo(arena: std.mem.Allocator, job: *VideoJob) !void {
         .skipped = added.skipped,
         .input = job.input,
     });
+    topics.afterImport(arena, db, added.published.source_id);
     indexing.startIndex(added.published.collection_id, job.job_id) catch
         app.events.emit(.@"ghostpen://research-progress", .{ .job_id = job.job_id, .stage = .keyword_only, .reason = "Could not start indexing. Try Index now." });
 }

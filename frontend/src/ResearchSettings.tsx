@@ -1,7 +1,7 @@
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   copyText, researchEmbeddingStatus, researchGrant, researchListCollections, researchMcpCommand,
-  researchModelsStatus, researchRevoke, researchSetKeepMedia, researchSetVisionProfile, researchTestVision,
+  researchModelsStatus, researchRevoke, researchSetAutoTopics, researchSetKeepMedia, researchSetVisionProfile, researchTestVision,
   type ResearchClient, type ResearchCollection, type ResearchEmbeddingStatus, type ResearchModelsStatus,
 } from "./api";
 import { VideoHelperRows } from "./ResearchVideo";
@@ -90,6 +90,13 @@ export default function ResearchSettings({ collections, copy, error, refresh, em
     finally { setSavingMedia(false); }
   }
 
+  async function saveAutoTopics(on: boolean) {
+    try {
+      await researchSetAutoTopics(on);
+      setModels((current) => current && { ...current, auto_topics: on });
+    } catch (err) { error(message(err)); }
+  }
+
   const vision = models?.vision_profiles.find(({ id }) => id === models.vision_profile);
   const [selected, setSelected] = useState<number | null>(null);
   const [client, setClient] = useState<ResearchClient | null>(null);
@@ -162,7 +169,7 @@ export default function ResearchSettings({ collections, copy, error, refresh, em
         <Card title="Models">
           <ul className="research-list">
             <li className="research-embedding-settings">
-              <label>Vision profile · Describes images and video frames
+              <label>Vision profile · Describes images and video frames, suggests topics
                 {models && <select value={models.vision_profile} disabled={savingProfile || testing}
                   title={vision && [vision.name, vision.service, vision.model].filter(Boolean).join(" · ")}
                   onChange={(event) => void chooseVisionProfile(event.target.value)}>
@@ -171,6 +178,9 @@ export default function ResearchSettings({ collections, copy, error, refresh, em
                 </select>}
               </label>
               {vision?.remote && <p className="small muted">Images and video frames are sent to {vision.service}.</p>}
+              <label className="checkbox"><input type="checkbox" checked={models?.auto_topics ?? false} disabled={!models}
+                onChange={(event) => void saveAutoTopics(event.target.checked)} /> Suggest topics after each import</label>
+              {vision?.remote && models?.auto_topics && <p className="small muted">For that, parts of each source's text or transcript are sent to {vision.service} too.</p>}
               <div className="row"><button className="btn small" disabled={!vision || savingProfile || testing}
                 onClick={() => { if (vision) void testVision(vision.id); }}>{testing ? "Testing…" : "Test vision"}</button></div>
               {testResult && <p className="small" role={testFailed ? "alert" : "status"}>{testResult}</p>}

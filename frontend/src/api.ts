@@ -787,7 +787,10 @@ export interface ResearchSource {
   };
   first_evidence_id: number;
   video: boolean;
+  topics: ResearchTopic[];
 }
+export interface ResearchTopic { id: number; name: string; sources: number }
+export interface ResearchTopicsProgress { source_id: number; stage: "finding" | "done" | "failed"; message: string | null }
 interface ResearchCitation extends ResearchMedia {
   source_id: number;
   source_title: string;
@@ -840,6 +843,7 @@ export interface ResearchModelsStatus {
   vision_profiles: { id: string; name: string; model: string; service: string; remote: boolean }[];
   vision_profile: string;
   keep_media: boolean;
+  auto_topics: boolean;
   embedding_model: string;
 }
 export const researchModelsStatus = () => invoke<ResearchModelsStatus>("research_models_status");
@@ -849,6 +853,15 @@ export const researchTestVision = (profile_id: string) =>
   invoke<string>("research_test_vision", { profile_id });
 export const researchSetKeepMedia = (keep: boolean) =>
   invoke<void>("research_set_keep_media", { keep });
+export const researchSetAutoTopics = (on: boolean) => invoke<void>("research_set_auto_topics", { on });
+export const researchTopics = () => invoke<ResearchTopic[]>("research_topics");
+export const researchAddTopic = (source_id: number, name: string) => invoke<void>("research_add_topic", { source_id, name });
+export const researchRemoveTopic = (source_id: number, topic_id: number) => invoke<void>("research_remove_topic", { source_id, topic_id });
+/** Into another topic's name merges the two. The id of the one that stays. */
+export const researchRenameTopic = (topic_id: number, name: string) => invoke<number>("research_rename_topic", { topic_id, name });
+export const researchDeleteTopic = (topic_id: number) => invoke<void>("research_delete_topic", { topic_id });
+/** Returns at once; the end comes as `ghostpen://research-topics`. */
+export const researchSuggestTopics = (source_id: number) => invoke<void>("research_suggest_topics", { source_id });
 export interface ResearchEmbeddingStatus {
   service: "ready" | "not_downloaded" | "service_not_running" | "unavailable";
   embedded: number;
@@ -866,8 +879,8 @@ export interface ResearchProgress {
 export const researchListCollections = () => invoke<ResearchCollection[]>("research_list_collections");
 export const researchListSources = (collection_id: number | null = null) =>
   invoke<ResearchSource[]>("research_list_sources", { collection_id });
-export const researchSearch = (query: string, collection_id: number | null, kinds: ResearchKind[] | null, mode: ResearchSearchMode, provenance: ResearchProvenance | null = null) =>
-  invoke<ResearchSearchResult>("research_search", { query, collection_id, kinds, mode, provenance });
+export const researchSearch = (query: string, collection_id: number | null, kinds: ResearchKind[] | null, mode: ResearchSearchMode, provenance: ResearchProvenance | null = null, topic_id: number | null = null) =>
+  invoke<ResearchSearchResult>("research_search", { query, collection_id, topic_id, kinds, mode, provenance });
 export const researchEmbeddingStatus = (collection_id: number | null) =>
   invoke<ResearchEmbeddingStatus>("research_embedding_status", { collection_id });
 export const researchStopIndex = (job_id: string) => invoke<boolean>("research_stop_index", { job_id });

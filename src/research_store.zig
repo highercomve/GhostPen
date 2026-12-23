@@ -786,7 +786,7 @@ test "without a usable query vector a hybrid search is the keyword search, and s
 
     // A database from before vectors is brought up to date by the writer.
     try std.testing.expectEqual(@as(?i64, schema_version), try store.db.queryInt("PRAGMA user_version"));
-    try std.testing.expectEqual(@as(i64, 5), schema_version);
+    try std.testing.expectEqual(@as(i64, 6), schema_version);
 }
 
 test "migration 4 rebuilds evidence for media kinds and keeps vectors and FTS" {

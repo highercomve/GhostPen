@@ -107,9 +107,10 @@ function speakerShares(blocks: ResearchBlock[]) {
 }
 
 /** A whole saved source, with the opened passage marked and ready to cite. */
-export default function ResearchReader({ evidence, source, back, copy, launch, select, describing, describe, error }: {
+export default function ResearchReader({ evidence, source, topics, back, copy, launch, select, describing, describe, error }: {
   evidence: ResearchEvidence;
   source?: ResearchSource;
+  topics: ReactNode;
   back: ReactNode;
   copy: (text: string, label: string) => void;
   launch: (url: string) => void;
@@ -236,6 +237,7 @@ export default function ResearchReader({ evidence, source, back, copy, launch, s
             `${blocks.length} ${blocks.length === 1 ? "passage" : "passages"}`,
             `Revision ${c.revision_id}${evidence.current ? "" : " (earlier)"}`].filter(Boolean).join(" · ")}
         </div>
+        {topics}
       </div>
       <div className="mt-actions">
         {evidence.current && !timed && <button className="mt-btn" disabled={describing} onClick={describe}>

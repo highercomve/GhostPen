@@ -7,17 +7,21 @@ const images = @import("research_images.zig");
 const embed = @import("research_embed.zig");
 const app = @import("research_app.zig");
 const indexing = @import("research_ui_index.zig");
+const topics = @import("research_topics.zig");
 
 const LibrarySource = struct {
     source: store.Source,
     first_evidence_id: i64,
     /// Imported as a video: it has a transcript, subtitles or frames.
     video: bool,
+    topics: []const topics.Topic,
 };
 
 const SearchArgs = struct {
     query: []const u8,
     collection_id: ?i64 = null,
+    /// Only sources with this topic.
+    topic_id: ?i64 = null,
     kinds: ?[]const store.Kind = null,
     provenance: ?store.Provenance = null,
     mode: enum { auto, keyword, hybrid } = .auto,
@@ -43,6 +47,7 @@ fn listSources(db: store.Store, arena: std.mem.Allocator, collection: ?i64) ![]c
             .source = source,
             .first_evidence_id = if (try first.step()) first.columnInt(0) else 0,
             .video = try timed.step() and timed.columnInt(0) != 0,
+            .topics = try topics.ofSource(db.db, arena, source.source_id),
         };
         first.reset();
         timed.reset();
@@ -50,9 +55,17 @@ fn listSources(db: store.Store, arena: std.mem.Allocator, collection: ?i64) ![]c
     return result;
 }
 
+fn filterOf(db: store.Store, arena: std.mem.Allocator, args: SearchArgs) !store.Filter {
+    return .{
+        .kinds_json = if (args.kinds) |kinds| try std.json.Stringify.valueAlloc(arena, kinds, .{}) else null,
+        .desktop_markers = true,
+        .provenance = args.provenance,
+        .sources_json = if (args.topic_id) |id| try topics.sourcesJson(db.db, arena, id) else null,
+    };
+}
+
 fn searchKeyword(db: store.Store, arena: std.mem.Allocator, scope: store.Scope, args: SearchArgs) ![]const store.Hit {
-    const kinds_json = if (args.kinds) |kinds| try std.json.Stringify.valueAlloc(arena, kinds, .{}) else null;
-    return db.searchFiltered(arena, scope, .{ .text = args.query, .limit = store.max_search_limit, .filter = .{ .kinds_json = kinds_json, .desktop_markers = true, .provenance = args.provenance } });
+    return db.searchFiltered(arena, scope, .{ .text = args.query, .limit = store.max_search_limit, .filter = try filterOf(db, arena, args) });
 }
 
 fn search(db: store.Store, arena: std.mem.Allocator, args: SearchArgs, availability: indexing.EmbeddingStatus, service: embed.Embedder) !SearchResult {
@@ -64,8 +77,7 @@ fn search(db: store.Store, arena: std.mem.Allocator, args: SearchArgs, availabil
     const status = try indexing.withCoverage(arena, initial, try db.coverage(arena, scope), vector);
     if (status.reason) |reason|
         return .{ .hits = try searchKeyword(db, arena, scope, args), .fallback = reason };
-    const kinds_json = if (args.kinds) |kinds| try std.json.Stringify.valueAlloc(arena, kinds, .{}) else null;
-    const found = try db.searchHybridFiltered(arena, scope, .{ .text = args.query, .limit = store.max_search_limit, .vector = vector, .filter = .{ .kinds_json = kinds_json, .desktop_markers = true, .provenance = args.provenance } });
+    const found = try db.searchHybridFiltered(arena, scope, .{ .text = args.query, .limit = store.max_search_limit, .vector = vector, .filter = try filterOf(db, arena, args) });
     if (found.mode == .keyword)
         return .{ .hits = try searchKeyword(db, arena, scope, args), .fallback = found.fallback.message() };
     return .{ .hits = found.hits, .search_mode = .hybrid };
@@ -217,6 +229,17 @@ test "search fallback prefers service errors, then model changes, and uses parti
     try std.testing.expectEqual(1, partial.hits.len);
     try std.testing.expectEqualStrings("\u{e000}Orchid\u{e001} [12]", partial.hits[0].snippet);
     try std.testing.expect((try indexing.indexScope(db, arena, scope, status, service)).ready);
+
+    // A topic narrows both ways of searching to its sources.
+    _ = try topics.add(db.db, saved.source_id, &.{"Plants"});
+    const plants = (try listSources(db, arena, null))[0].topics;
+    try std.testing.expectEqualStrings("Plants", plants[0].name);
+    for ([_]@FieldType(SearchArgs, "mode"){ .keyword, .hybrid }) |mode| {
+        const inside = try search(db, arena, .{ .query = args.query, .mode = mode, .topic_id = plants[0].id }, status, service);
+        try std.testing.expect(inside.hits.len > 0);
+        const outside = try search(db, arena, .{ .query = args.query, .mode = mode, .topic_id = plants[0].id + 1 }, status, service);
+        try std.testing.expectEqual(0, outside.hits.len);
+    }
 }
 
 test "a source with timed passages is listed as a video, a page is not" {

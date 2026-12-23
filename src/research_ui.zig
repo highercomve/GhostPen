@@ -17,10 +17,12 @@ const settings = @import("research_ui_settings.zig");
 const mcp_ui = @import("research_ui_mcp.zig");
 const video_ui = @import("research_ui_video.zig");
 const chat_ui = @import("research_ui_chat.zig");
+const topics_ui = @import("research_ui_topics.zig");
 
 pub const Progress = app.Progress;
 pub const VideoProgress = video_ui.VideoProgress;
 pub const AnswerChunk = chat_ui.AnswerChunk;
+pub const TopicsProgress = topics_ui.TopicsProgress;
 pub const videoStartup = video_ui.videoStartup;
 pub const videoShutdown = video_ui.videoShutdown;
 
@@ -52,6 +54,13 @@ pub const Commands = struct {
     pub const research_ask = chat_ui.Commands.research_ask;
     pub const research_ask_stop = chat_ui.Commands.research_ask_stop;
     pub const research_delete_answer = chat_ui.Commands.research_delete_answer;
+    pub const research_topics = topics_ui.Commands.research_topics;
+    pub const research_add_topic = topics_ui.Commands.research_add_topic;
+    pub const research_remove_topic = topics_ui.Commands.research_remove_topic;
+    pub const research_rename_topic = topics_ui.Commands.research_rename_topic;
+    pub const research_delete_topic = topics_ui.Commands.research_delete_topic;
+    pub const research_suggest_topics = topics_ui.Commands.research_suggest_topics;
+    pub const research_set_auto_topics = topics_ui.Commands.research_set_auto_topics;
 };
 
 /// What `ghostpen research` needs of the app (src/research_cli.zig `Host`).

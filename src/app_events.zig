@@ -74,12 +74,13 @@ pub const events = oriel.App.events(Events);
 
 // Keep Research payloads at the end of the frontend event registry without
 // making the core emitters import Research.
-pub fn withResearch(comptime Progress: type, comptime VideoProgress: type, comptime AnswerChunk: type) type {
-    const names = std.meta.fieldNames(Events).* ++ .{ "ghostpen://research-progress", "ghostpen://research-video", "ghostpen://research-answer" };
+pub fn withResearch(comptime Progress: type, comptime VideoProgress: type, comptime AnswerChunk: type, comptime TopicsProgress: type) type {
+    const names = std.meta.fieldNames(Events).* ++ .{ "ghostpen://research-progress", "ghostpen://research-video", "ghostpen://research-answer", "ghostpen://research-topics" };
     var types: [names.len]type = undefined;
     for (std.meta.fields(Events), 0..) |field, index| types[index] = field.type;
-    types[names.len - 3] = Progress;
-    types[names.len - 2] = VideoProgress;
-    types[names.len - 1] = AnswerChunk;
+    types[names.len - 4] = Progress;
+    types[names.len - 3] = VideoProgress;
+    types[names.len - 2] = AnswerChunk;
+    types[names.len - 1] = TopicsProgress;
     return @Struct(.auto, null, &names, &types, &@splat(.{}));
 }

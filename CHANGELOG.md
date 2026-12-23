@@ -4,6 +4,13 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
 ## [Unreleased]
 
+### Added
+
+- Research topics: after an import, the profile that describes pictures
+  suggests a few topics for the source. Add, remove, rename, merge or
+  delete them, and filter the library and search by one. Turn the
+  suggestions off in Research settings.
+
 ### Changed
 
 - Research videos get many more frames: one whenever the picture changes

@@ -7,7 +7,7 @@ const Error = @import("research_types.zig").Error;
 /// `PRAGMA user_version` of a current database: the count of `migrations`.
 pub const schema_version: i64 = migrations.len;
 /// The oldest version a reader (search, the MCP server) can use as it is:
-/// it can't migrate, and what came after 4 only the desktop chat reads.
+/// it can't migrate, and what came after 4 (the chat, topics) only the desktop reads.
 pub const oldest_readable: i64 = 4;
 
 /// Each entry takes the schema from its index to the next version.
@@ -144,6 +144,22 @@ pub const migrations = [_][:0]const u8{
     \\  created_at INTEGER NOT NULL
     \\);
     \\CREATE INDEX research_answers_source ON research_answers(source_id);
+    ,
+    // 6: topics, the subjects a source is filed under
+    // (src/research_topics.zig). `topics_given`: it had some once, so the
+    // model doesn't suggest them again by itself.
+    \\CREATE TABLE topics(
+    \\  id INTEGER PRIMARY KEY,
+    \\  name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    \\);
+    \\CREATE TABLE source_topics(
+    \\  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    \\  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    \\  position INTEGER NOT NULL,
+    \\  PRIMARY KEY (source_id, topic_id)
+    \\) WITHOUT ROWID;
+    \\CREATE INDEX source_topics_topic ON source_topics(topic_id);
+    \\ALTER TABLE sources ADD COLUMN topics_given INTEGER NOT NULL DEFAULT 0;
     ,
 };
 

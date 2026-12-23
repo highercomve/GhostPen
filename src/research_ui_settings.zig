@@ -7,6 +7,7 @@ const llm_models = @import("llm_models.zig");
 const vision = @import("research_vision.zig");
 const ai = @import("ai.zig");
 const app = @import("research_app.zig");
+const topics = @import("research_topics.zig");
 
 const VisionProfile = struct {
     id: []const u8,
@@ -21,6 +22,8 @@ const ModelsStatus = struct {
     vision_profile: []const u8,
     embedding_model: []const u8 = "EmbeddingGemma (built-in)",
     keep_media: bool,
+    /// Suggest topics after each import.
+    auto_topics: bool,
 };
 
 fn profileById(settings: app.Settings, id: []const u8) ?ai.Profile {
@@ -98,6 +101,7 @@ pub const Commands = struct {
             .vision_profiles = info,
             .vision_profile = selected.id,
             .keep_media = std.mem.eql(u8, keep, "true") or std.mem.eql(u8, keep, "1"),
+            .auto_topics = try topics.automatic(db, arena),
         };
     }
 
