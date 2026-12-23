@@ -229,7 +229,7 @@ jobs:
           path: zig-out/package/*
 
   macos:
-    runs-on: macos-latest
+    runs-on: [self-hosted, m1-pantacor]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -258,8 +258,11 @@ jobs:
           node-version: lts/*
       - name: Oriel CLI
         run: |
-          curl -fsSL https://raw.githubusercontent.com/highercomve/Oriel/main/install.sh | ORIEL_VERSION=$ORIEL_VERSION ORIEL_INSTALL_DIR=/usr/local/bin sh
-          oriel --version
+          # Into the job's own folder: /usr/local/bin is root's on the self-hosted Mac.
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL https://raw.githubusercontent.com/highercomve/Oriel/main/install.sh | ORIEL_VERSION=$ORIEL_VERSION ORIEL_INSTALL_DIR="$RUNNER_TEMP/bin" sh
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/oriel" --version
       - name: Unit tests
         run: zig build test --summary all
       # Signed with GhostPen's self-signed certificate (`oriel signing`): the
