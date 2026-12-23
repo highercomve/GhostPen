@@ -13,6 +13,8 @@
   --accent-soft: #2b3354;
   /* Text on a solid accent fill: dark ink here (6.2:1), white in light mode. */
   --on-accent: #0b0e16;
+  /* A ticked checkbox's mark, in --on-accent (an image can't read the variable). */
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-7' fill='none' stroke='%230b0e16' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --danger: #ff6b6b;
   --ok: #62d39a;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -34,6 +36,7 @@
     --accent: #2f5be0;
     --accent-soft: #e7edff;
     --on-accent: #ffffff;
+    --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-7' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     --danger: #d64545;
     --ok: #1a9d5f;
   }
@@ -85,7 +88,7 @@ input[type="checkbox"]:hover:not(:disabled) { border-color: var(--accent); }
 input[type="checkbox"]:checked {
   border-color: var(--accent);
   background-color: var(--accent);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-7' fill='none' stroke='%230b0e16' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image: var(--tick);
 }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input[type="checkbox"]:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -706,7 +709,7 @@ input, select {
   font-size: 13px;
   width: 100%;
 }
-input[type="checkbox"] { width: 16px; }
+input[type="checkbox"] { width: 16px; padding: 0; } /* square: text fields' padding widened it */
 input[type="range"] { padding: 0; border-color: var(--border); }
 input:focus, select:focus { outline: none; border-color: var(--accent); }
 .settings .row input { min-width: 0; flex: 1; }

@@ -22,6 +22,13 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
   the same as one from the last 30 seconds are skipped.
 - Video frames are saved at 768 pixels instead of 1280, about half the
   space each, and a vision server is asked about four at a time.
+- The Research library is upgraded the first time this version opens it.
+  GhostPen 0.6.0 can't open it afterwards.
+
+### Fixed
+
+- Checkboxes are square, and their tick is white in the light theme, where
+  it was black on blue.
 
 ## [0.6.0] - 2026-12-23
 

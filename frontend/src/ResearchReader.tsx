@@ -106,6 +106,14 @@ function speakerShares(blocks: ResearchBlock[]) {
     .map(([name, ms], i) => ({ name, ms, color: (i + 1) % 8, share: total ? Math.round(ms / total * 100) : 0 }));
 }
 
+/** One thing to make again; `locked` says why it can't be changed now. */
+function Part({ label, on, set, locked }: { label: string; on: boolean; set: (on: boolean) => void; locked?: string }) {
+  return <label className={`research-part${on ? " on" : ""}${locked ? " locked" : ""}`}>
+    <input type="checkbox" checked={on} disabled={!!locked} onChange={(event) => set(event.target.checked)} />
+    <span>{label}</span>{locked && <span className="research-part-note">{locked}</span>}
+  </label>;
+}
+
 /** What running a video again with these parts does. */
 function againText({ transcript, frames, descriptions }: RerunParts, web: boolean, pictures: number) {
   if (!transcript && !frames && !descriptions) return "Choose what to make again.";
@@ -269,21 +277,23 @@ export default function ResearchReader({ evidence, source, topics, rerun, runnin
       </div>
     </header>
     {again && source && !running && <div className="research-again" role="group" aria-label="Run this source again">
-      {source.video && <div className="research-again-parts" role="group" aria-label="What to make again">
-        <label className="checkbox"><input type="checkbox" checked={again.transcript}
-          onChange={(event) => setAgain({ ...again, transcript: event.target.checked })} /> Transcript</label>
-        <label className="checkbox"><input type="checkbox" checked={again.frames}
-          onChange={(event) => setAgain({ ...again, frames: event.target.checked })} /> Frames</label>
-        <label className="checkbox" title={again.frames ? "New frames are always described" : undefined}><input type="checkbox"
-          checked={again.frames || again.descriptions} disabled={again.frames || pictures === 0}
-          onChange={(event) => setAgain({ ...again, descriptions: event.target.checked })} /> Descriptions</label>
-        <button className="mt-link" type="button" onClick={() => setAgain(everything ? { transcript: false, frames: false, descriptions: false }
-          : { transcript: true, frames: true, descriptions: true })}>{everything ? "Clear" : "Everything"}</button>
-      </div>}
-      <p>{source.video ? againText(again, web, pictures) : "Reads the page again and describes its pictures. What you have now stays until the new version is saved."}</p>
-      <button autoFocus className="btn small primary" disabled={source.video && !again.transcript && !again.frames && !again.descriptions}
-        onClick={() => { setAgain(null); rerun(source, again); }}>Run again</button>
-      <button className="btn small" onClick={() => setAgain(null)}>Cancel</button>
+      {source.video && <fieldset className="research-again-parts">
+        <legend>What to make again</legend>
+        <Part label="Everything" on={everything} set={(on) => setAgain({ transcript: on, frames: on, descriptions: on })} />
+        <span className="research-again-line" aria-hidden="true" />
+        <Part label="Transcript" on={again.transcript} set={(transcript) => setAgain({ ...again, transcript })} />
+        <Part label="Frames" on={again.frames} set={(frames) => setAgain({ ...again, frames })} />
+        <Part label="Descriptions" on={again.frames || again.descriptions} set={(descriptions) => setAgain({ ...again, descriptions })}
+          locked={again.frames ? "with frames" : pictures === 0 ? "no frames yet" : undefined} />
+      </fieldset>}
+      <div className="research-again-foot">
+        <p>{source.video ? againText(again, web, pictures) : "Reads the page again and describes its pictures. What you have now stays until the new version is saved."}</p>
+        <div>
+          <button className="btn small" onClick={() => setAgain(null)}>Cancel</button>
+          <button autoFocus className="btn small primary" disabled={source.video && !again.transcript && !again.frames && !again.descriptions}
+            onClick={() => { setAgain(null); rerun(source, again); }}>Run again</button>
+        </div>
+      </div>
     </div>}
     {shares.length > 1 && <div className="mt-speakers-wrap"><div className="mt-share">
       <div className="mt-share-top"><span className="mt-share-caption">Share of speech</span>
