@@ -2,7 +2,7 @@
 
 This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
-## [0.6.0] - 2026-12-22
+## [0.6.0] - 2026-12-23
 
 ### Added
 
