@@ -900,7 +900,7 @@ test "a cancel gives up the transcription in flight: the runner is killed within
     cancel_flag = &cancel;
     defer cancel_flag = null;
     // The runner's buffers outlive this test's allocator checks.
-    const result = request(io, std.heap.smp_allocator, arena, .{ .cmd = "transcribe", .model = "none" }, &samples);
+    const result = request(io, oriel.gpa, arena, .{ .cmd = "transcribe", .model = "none" }, &samples);
     const took_ms = began.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expectError(error.TranscribeFailed, result);
     try std.testing.expect(cancel.load(.acquire));

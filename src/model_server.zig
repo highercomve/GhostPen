@@ -66,7 +66,7 @@ const keepAliveMs = parsed_chat.keepAliveMs;
 const parseChat = parsed_chat.parseChat;
 
 const log = std.log.scoped(.model_server);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 pub const Reply = struct { status: std.http.Status = .ok, body: []const u8, content_type: []const u8 = "application/json" };
 

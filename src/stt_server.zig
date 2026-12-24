@@ -41,6 +41,7 @@
 //! `ffmpeg`, which must be installed.
 
 const std = @import("std");
+const oriel = @import("oriel");
 const services = @import("app_services.zig");
 const models = @import("models.zig");
 const model_server = @import("model_server.zig");
@@ -48,7 +49,7 @@ const tts = @import("tts.zig");
 const wav = @import("wav.zig");
 
 const log = std.log.scoped(.stt_server);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 /// Uploads larger than this are refused (an hour of opus is ~30 MB).
 const max_body = 200 * 1024 * 1024;

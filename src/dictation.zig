@@ -19,7 +19,7 @@ const App = oriel.App;
 const events = @import("app_events.zig").events;
 const audio = oriel.audio_capture;
 const log = std.log.scoped(.dictation);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 const rate = models.sample_rate;
 const read_chunk = rate / 10;

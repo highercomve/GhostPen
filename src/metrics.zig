@@ -9,7 +9,9 @@
 
 const std = @import("std");
 
-const gpa = std.heap.smp_allocator;
+const root = @import("root");
+// The standalone CLI links no Oriel GUI module.
+const gpa = if (@hasDecl(root, "app_allocator")) root.app_allocator else std.heap.smp_allocator;
 
 var mutex: std.Io.Mutex = .init;
 

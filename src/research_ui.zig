@@ -71,7 +71,7 @@ fn cliPrepare(init: std.process.Init, arena: std.mem.Allocator) void {
     if (app.llmDirs(arena)) |dirs| {
         whisper_models.search_dirs = dirs.others;
     } else |_| {}
-    services.context.?.shared.load(init.io, std.heap.smp_allocator);
+    services.context.?.shared.load(init.io, oriel.gpa);
 }
 
 test "research library commands use the database override and keep access separate from MCP grants" {

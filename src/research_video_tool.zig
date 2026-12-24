@@ -8,6 +8,7 @@
 //! it also ends if GhostPen itself dies.
 
 const std = @import("std");
+const oriel = @import("oriel");
 const builtin = @import("builtin");
 const ProcessTree = @import("process_tree.zig");
 
@@ -53,7 +54,7 @@ const Stream = struct {
     raw: bool = false,
     out: std.ArrayList(u8) = .empty,
 
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
 
     fn pump(s: *Stream) void {
         var buf: [16 * 1024]u8 = undefined;

@@ -90,7 +90,7 @@ const VideoJobs = struct {
         self.mutex.lockUncancelable(app.io());
         if (self.current == job) self.current = null;
         self.mutex.unlock(app.io());
-        job.free(std.heap.smp_allocator);
+        job.free(oriel.gpa);
     }
 
     fn busy(self: *VideoJobs) bool {
@@ -124,7 +124,7 @@ const events = oriel.App.events(struct { @"ghostpen://research-video": VideoProg
 
 /// Sweep the job folders an earlier GhostPen left behind (when the app starts).
 pub fn videoStartup() void {
-    var scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var scratch: std.heap.ArenaAllocator = .init(oriel.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
     const path = app.databasePath(arena) catch return;
@@ -195,7 +195,7 @@ fn stageProgress(job_id: []const u8, input: []const u8, event: video.Event) Vide
 /// so), the meetings' speaker model and, when frames are wanted, the
 /// selected vision profile. The desktop app and the CLI both build them here.
 pub fn videoEngines(arena: std.mem.Allocator, describe_frames: bool) !video.Real {
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     const s = app.settings(arena) catch app.Settings{};
     const whisper = try arena.dupe(u8, s.captions.model);
     const found = whisper_models.resolve(app.io(), gpa, whisper) catch null;
@@ -239,7 +239,7 @@ fn runVideo(arena: std.mem.Allocator, job: *VideoJob) !void {
     real.vision_cancel = &job.cancel;
     const path = try app.databasePath(arena);
     var diag: video.Diag = .{};
-    const added = video.addVideo(app.io(), std.heap.smp_allocator, arena, real.engines(), .{
+    const added = video.addVideo(app.io(), oriel.gpa, arena, real.engines(), .{
         .db_path = path,
         .input = job.input,
         .collection = job.collection,
@@ -281,7 +281,7 @@ fn runVideo(arena: std.mem.Allocator, job: *VideoJob) !void {
 }
 
 fn videoWorker(job: *VideoJob) void {
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     defer video_jobs.finish(job);
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
@@ -304,13 +304,13 @@ fn startVideo(arena: std.mem.Allocator, raw: []const u8, name: []const u8, job_i
     // Everything that can fail is done before the worker exists: once it
     // is started the job is the worker's, and this call only returns.
     const reply: VideoStarted = .{ .input = try arena.dupe(u8, input), .youtube = youtube };
-    try launch(try VideoJob.create(std.heap.smp_allocator, input, collection, job_id, describe_frames));
+    try launch(try VideoJob.create(oriel.gpa, input, collection, job_id, describe_frames));
     return reply;
 }
 
 /// Give a job its worker; it is freed here when it can't have one.
 fn launch(job: *VideoJob) !void {
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     var owned = false;
     defer if (!owned) job.free(gpa);
 
@@ -372,7 +372,7 @@ pub const Commands = struct {
         const input = if (std.mem.startsWith(u8, url, "file://")) url["file://".len..] else url;
         const youtube = video.youtubeId(input) != null;
         // It may be the job's to free as soon as it is launched.
-        const job = try VideoJob.create(std.heap.smp_allocator, input, saved.collection, args.job_id, true);
+        const job = try VideoJob.create(oriel.gpa, input, saved.collection, args.job_id, true);
         job.again = .{ .source_id = args.source_id, .transcript = args.transcript, .frames = args.frames, .descriptions = args.descriptions };
         if (!args.transcript and !args.frames) job.last = .{ .stage = .describing };
         try launch(job);
@@ -426,7 +426,7 @@ pub const Commands = struct {
             break :blk video.ytdlpPathSetting(db, arena) catch "";
         };
         const s = app.settings(arena) catch app.Settings{};
-        const gpa = std.heap.smp_allocator;
+        const gpa = oriel.gpa;
         const found = whisper_models.resolve(app.io(), gpa, s.captions.model) catch null;
         if (found) |p| gpa.free(p);
         return .{
@@ -464,7 +464,7 @@ test "a video cancel reaches the job with that id, and no other" {
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     // The running import, as `startVideo` leaves it (without its worker).
     const job = try VideoJob.create(gpa, "/videos/talk.mp4", "Talks", "job-7", true);
     video_jobs.mutex.lockUncancelable(app.io());
@@ -505,7 +505,7 @@ test "a video cancel reaches the job with that id, and no other" {
 
 test "the app's end cancels the running import, waits for its worker and sends no more events" {
     defer video_jobs = .{};
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     const job = try VideoJob.create(gpa, "/videos/talk.mp4", "Talks", "job-9", true);
     // A worker that does what the pipeline does: runs until its cancel is set.
     const Worker = struct {

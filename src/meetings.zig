@@ -26,7 +26,7 @@ const meeting_transcription = @import("meeting_transcription.zig");
 const App = oriel.App;
 const events = @import("app_events.zig").events;
 const log = std.log.scoped(.meetings);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 const rate = models.sample_rate;
 
 pub const Meeting = store.Meeting;

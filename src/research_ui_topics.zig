@@ -10,7 +10,7 @@ const app = @import("research_app.zig");
 const settings = @import("research_ui_settings.zig");
 
 const log = std.log.scoped(.research);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 /// Topics for one source: the model is looking, is done, or failed.
 pub const TopicsProgress = struct {

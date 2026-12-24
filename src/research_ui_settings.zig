@@ -121,7 +121,7 @@ pub const Commands = struct {
             return oriel.ipc.fail("Choose an existing AI profile.", .{});
         };
         var diag: vision.Diag = .{};
-        return vision.testProfile(app.io(), std.heap.smp_allocator, arena, profile, &diag) catch |err| switch (err) {
+        return vision.testProfile(app.io(), oriel.gpa, arena, profile, &diag) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => oriel.ipc.fail("{s}", .{if (diag.message.len > 0) diag.message else "Could not run the vision test."}),
         };

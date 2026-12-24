@@ -8,7 +8,7 @@ const store = @import("meeting_store.zig");
 const meeting_timing = @import("meeting_timing.zig");
 const emitState = @import("meeting_ai.zig").emitState;
 const log = std.log.scoped(.meetings);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 const rate = models.sample_rate;
 
 /// Transcription windows: 5 minutes, ending in the quietest moment of

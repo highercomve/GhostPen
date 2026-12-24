@@ -11,7 +11,7 @@ const app = @import("research_app.zig");
 const indexing = @import("research_ui_index.zig");
 
 const log = std.log.scoped(.research);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 /// The answer as it is written. `reset` starts it over (a shorter retry).
 pub const AnswerChunk = struct { job_id: []const u8, text: []const u8, reset: bool = false };

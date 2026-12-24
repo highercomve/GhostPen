@@ -1,5 +1,6 @@
 //! Image and video-frame descriptions through a Research AI profile.
 const std = @import("std");
+const oriel = @import("oriel");
 const builtin = @import("builtin");
 const zigimg = @import("zigimg");
 const ai = @import("ai.zig");
@@ -306,7 +307,7 @@ fn httpCompletion(client: Client, arena: std.mem.Allocator, req: ai.Request, dia
 }
 
 const LocalRequest = struct {
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     arena: std.heap.ArenaAllocator = .init(gpa),
     refs: std.atomic.Value(u8) = .init(2),
     done: std.Io.Event = .unset,

@@ -1,3 +1,5 @@
+pub const app_allocator = @import("oriel").gpa;
+
 test {
     _ = @import("gguf_context.zig");
     _ = @import("ai.zig");

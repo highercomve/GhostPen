@@ -9,7 +9,7 @@ const services = @import("app_services.zig");
 const windows = @import("app_windows.zig");
 const actions = @import("app_actions.zig");
 const events = @import("app_events.zig").events;
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 const log = std.log.scoped(.ghostpen);
 
 // ---- the link summarizer ---------------------------------------------------------------

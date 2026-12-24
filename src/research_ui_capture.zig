@@ -25,7 +25,7 @@ fn imageProgress(job_id: []const u8, index: usize, total: usize) void {
 }
 
 fn add(arena: std.mem.Allocator, input: []const u8, name: []const u8, job_id: []const u8) !app.Published {
-    const gpa = std.heap.smp_allocator;
+    const gpa = oriel.gpa;
     const collection = try app.checkCollection(name);
     const home = app.env().get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME");
     app.progress(job_id, .reading);
@@ -103,7 +103,7 @@ pub const Commands = struct {
         const db = try app.openLibrary(arena);
         defer db.close();
         const model = try settings.captureVisionProfile(arena, db);
-        const result = images.describeMissing(.{ .io = app.io(), .gpa = std.heap.smp_allocator, .env = app.env(), .cache_dir = try app.imageCacheDir(arena) }, arena, db, try db.everything(arena), args.source_id, model) catch |err| switch (err) {
+        const result = images.describeMissing(.{ .io = app.io(), .gpa = oriel.gpa, .env = app.env(), .cache_dir = try app.imageCacheDir(arena) }, arena, db, try db.everything(arena), args.source_id, model) catch |err| switch (err) {
             error.VisionUnavailable => return oriel.ipc.fail("Choose an available AI profile in Research settings.", .{}),
             else => return err,
         };

@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const oriel = @import("oriel");
 const services = @import("app_services.zig");
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 const log = std.log.scoped(.meetings);
 
 // ---- the Meetings window's audio -------------------------------------------------------------

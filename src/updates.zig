@@ -24,7 +24,7 @@ const settings_mod = @import("settings.zig");
 
 const updater = oriel.updater;
 const log = std.log.scoped(.updates);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 pub const version: []const u8 = @import("ghostpen_build").version;
 pub const releases_url = "https://github.com/highercomve/GhostPen/releases/latest";

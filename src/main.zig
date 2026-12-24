@@ -43,7 +43,8 @@ const probeInput = actions.probeInput;
 pub const std_options: std.Options = .{ .logFn = oriel.log.logFn };
 pub const Settings = settings_mod.Settings;
 const log = std.log.scoped(.ghostpen);
-const gpa = std.heap.smp_allocator;
+pub const app_allocator = oriel.gpa;
+const gpa = app_allocator;
 
 // ---- shared state ----------------------------------------------------------------------
 

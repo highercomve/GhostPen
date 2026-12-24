@@ -2,6 +2,7 @@
 //! search and evidence. The library owner reads every collection; grants
 //! apply only to the separate MCP process.
 const std = @import("std");
+const oriel = @import("oriel");
 const store = @import("research_store.zig");
 const images = @import("research_images.zig");
 const embed = @import("research_embed.zig");
@@ -152,7 +153,7 @@ pub const Commands = struct {
         defer q.finalize();
         try q.bindInt(1, args.evidence_id);
         if (!try q.step()) return null;
-        const data = images.readerImage(.{ .io = app.io(), .gpa = std.heap.smp_allocator, .env = app.env(), .cache_dir = try app.imageCacheDir(arena) }, arena, .{ .source = q.columnText(0), .url = q.columnText(1) }) catch |err| switch (err) {
+        const data = images.readerImage(.{ .io = app.io(), .gpa = oriel.gpa, .env = app.env(), .cache_dir = try app.imageCacheDir(arena) }, arena, .{ .source = q.columnText(0), .url = q.columnText(1) }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };

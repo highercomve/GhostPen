@@ -1,7 +1,7 @@
 const std = @import("std");
 const oriel = @import("oriel");
 const audio = oriel.audio_capture;
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 
 /// An audio source for the Settings pickers: `name` is what the settings
 /// store (on Windows an endpoint id, unreadable), `label` what to show.

@@ -16,7 +16,7 @@ const llm_models = @import("llm_models.zig");
 
 const sp = oriel.speakers;
 const log = std.log.scoped(.speakers);
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 // Speaker labels aren't built for every platform (oriel.speakers.available:
 // not Android yet): there, every entry point says no.
 const rate = if (sp.available) sp.sample_rate else 16000;

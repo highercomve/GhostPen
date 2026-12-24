@@ -14,7 +14,7 @@ const AiProgress = event_api.AiProgress;
 const events = event_api.events;
 const Settings = settings_mod.Settings;
 const App = oriel.App;
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 const log = std.log.scoped(.ghostpen);
 
 /// What the menu works on (the clipboard after the trigger's copy), and what

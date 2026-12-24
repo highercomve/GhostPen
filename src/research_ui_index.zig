@@ -26,7 +26,7 @@ const IndexJob = struct {
     next: ?*IndexJob,
 };
 
-const gpa = std.heap.smp_allocator;
+const gpa = oriel.gpa;
 var jobs_mutex: std.Io.Mutex = .init;
 var jobs: ?*IndexJob = null;
 var index_mutex: std.Io.Mutex = .init;
@@ -35,12 +35,12 @@ var probe_mutex: std.Io.Mutex = .init;
 
 var index_jobs: std.atomic.Value(usize) = .init(0);
 
-var probe_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+var probe_arena: std.heap.ArenaAllocator = .init(oriel.gpa);
 
 var probe: ?struct { at: i64, result: EmbeddingStatus, vector: ?store.QueryVector } = null;
 
 pub fn embeddingService(timeout_ms: u32) embed.ServiceEmbedder {
-    return .{ .io = app.io(), .env = app.env(), .gpa = std.heap.smp_allocator, .timeout_ms = timeout_ms };
+    return .{ .io = app.io(), .env = app.env(), .gpa = oriel.gpa, .timeout_ms = timeout_ms };
 }
 
 pub fn serviceStatus(arena: std.mem.Allocator) !EmbeddingStatus {
@@ -111,7 +111,7 @@ pub fn indexScope(db: store.Store, arena: std.mem.Allocator, scope: store.Scope,
         .ready => {},
     }
     var diag: embed.Diag = .{};
-    const result = embed.index(db, std.heap.smp_allocator, arena, service, scope, &diag) catch |err|
+    const result = embed.index(db, oriel.gpa, arena, service, scope, &diag) catch |err|
         return .{ .reason = if (diag.message.len > 0) diag.message else @errorName(err) };
     if (!result.active) return .{ .reason = "Embedding model changed. Index all collections to finish switching models." };
     const coverage = try db.coverage(arena, scope);
