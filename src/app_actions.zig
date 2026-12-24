@@ -43,6 +43,64 @@ fn replace(slot: *Content, new: Content) void {
     slot.* = new;
 }
 
+/// Take the snapshot; the caller owns it. Whoever takes it decides what the
+/// clipboard holds next: `deliver` for a result, else `menu_dismissed`.
+fn takeSnapshot() Content {
+    state_mutex.lockUncancelable(services.io());
+    defer state_mutex.unlock(services.io());
+    defer snapshot = .empty;
+    return snapshot;
+}
+
+/// Put a taken snapshot back, unless a new trigger took its own meanwhile.
+fn returnSnapshot(snap: Content) void {
+    state_mutex.lockUncancelable(services.io());
+    defer state_mutex.unlock(services.io());
+    if (snapshot == .empty) snapshot = snap else snap.deinit();
+}
+
+/// What `deliver` and `menu_dismissed` do to the desktop; the tests bring
+/// their own.
+const Desktop = struct {
+    fn readText(_: Desktop) ![]u8 {
+        return oriel.clipboard.readText(gpa);
+    }
+
+    fn writeText(_: Desktop, text: []const u8) !void {
+        return oriel.clipboard.writeText(text);
+    }
+
+    fn canPaste(_: Desktop, s: Settings) bool {
+        // Android has no synthetic input: the result is copied (and shown).
+        return oriel.input.available and useSynthetic(s);
+    }
+
+    /// Hide the menu, so the app underneath gets the keystroke.
+    fn hideMenu(_: Desktop) void {
+        App.runOnMain({}, struct {
+            fn hide(_: void) void {
+                if (App.getWindow("main")) |w| w.hide();
+            }
+        }.hide);
+        services.io().sleep(.fromMilliseconds(150), .awake) catch {};
+    }
+
+    fn paste(_: Desktop) !void {
+        if (!oriel.input.available) return error.InputUnavailable;
+        return oriel.input.paste();
+    }
+
+    /// Takes ownership of `snap`.
+    fn restore(_: Desktop, snap: Content, delay_ms: u64) void {
+        if (delay_ms == 0) return restoreSnapshot(snap, 0);
+        const t = std.Thread.spawn(.{}, restoreSnapshot, .{ snap, delay_ms }) catch |err| {
+            log.warn("the previous clipboard is not restored: {s}", .{@errorName(err)});
+            return snap.deinit();
+        };
+        t.detach();
+    }
+};
+
 pub fn acquireBusy() !void {
     if (services.context.?.busy.swap(true, .acq_rel)) return oriel.ipc.fail("Another action is still running.", .{});
 }
@@ -258,51 +316,50 @@ fn showResult(output: []const u8) ProcessResult {
 /// the menu first so it gets the keystroke), then restore what the
 /// clipboard held before.
 fn deliver(output: []const u8, s: Settings) !ProcessResult {
-    oriel.clipboard.writeText(output) catch |err| {
+    return deliverTo(Desktop{}, output, s);
+}
+
+fn deliverTo(desktop: anytype, output: []const u8, s: Settings) !ProcessResult {
+    // Before anything else: hiding the menu below makes its page call
+    // `menu_dismissed`, which must find no snapshot to restore or drop. A new
+    // trigger during the restore delay must not replace it either.
+    const snap = takeSnapshot();
+    desktop.writeText(output) catch |err| {
+        returnSnapshot(snap); // the menu stays open: closing it restores
         log.warn("deliver: writing the clipboard failed: {s}", .{@errorName(err)});
         return oriel.ipc.fail("Could not write the clipboard ({s}).", .{@errorName(err)});
     };
-    // Android has no synthetic input: the result is copied (and shown).
-    if (!oriel.input.available or !useSynthetic(s)) {
+    if (!desktop.canPaste(s)) {
+        snap.deinit();
         log.info("deliver: {d} chars on the clipboard (manual mode: paste with Ctrl+V)", .{output.len});
         return .{ .output = output, .pasted = false, .manual = true };
     }
 
-    App.runOnMain({}, struct {
-        fn hide(_: void) void {
-            if (App.getWindow("main")) |w| w.hide();
-        }
-    }.hide);
-    services.io().sleep(.fromMilliseconds(150), .awake) catch {};
-    oriel.input.paste() catch |err| {
+    desktop.hideMenu();
+    desktop.paste() catch |err| {
+        snap.deinit();
         log.warn("paste failed ({s}); the result is on the clipboard", .{@errorName(err)});
         return .{ .output = output, .pasted = false, .manual = true };
     };
     log.info("deliver: {d} chars on the clipboard, Ctrl+V sent; the previous clipboard comes back in {d} ms", .{ output.len, s.restoreDelayMs });
 
-    // Restore after the target app has read the clipboard. The snapshot is
-    // taken now: a new trigger during the delay must not replace it.
-    state_mutex.lockUncancelable(services.io());
-    const snap = snapshot;
-    snapshot = .empty;
-    state_mutex.unlock(services.io());
-    const t = std.Thread.spawn(.{}, restoreSnapshot, .{ snap, s.restoreDelayMs }) catch {
-        snap.deinit();
-        return .{ .output = output, .pasted = true, .manual = false };
-    };
-    t.detach();
+    // Restore after the target app has read the clipboard.
+    desktop.restore(snap, s.restoreDelayMs);
     return .{ .output = output, .pasted = true, .manual = false };
 }
 
 fn restoreSnapshot(snap: Content, delay_ms: u64) void {
     defer snap.deinit();
     services.io().sleep(.fromMilliseconds(@intCast(@min(delay_ms, 60_000))), .awake) catch {};
-    log.info("deliver: previous clipboard restored ({s})", .{@tagName(snap)});
-    switch (snap) {
-        .empty => {},
-        .text => |t| oriel.clipboard.writeText(t) catch |err| log.warn("restore clipboard: {s}", .{@errorName(err)}),
-        .image => |png| oriel.clipboard.writeImage(png) catch |err| log.warn("restore clipboard image: {s}", .{@errorName(err)}),
-    }
+    // Nothing was read before the copy: the result stays, rather than an
+    // emptied clipboard.
+    if (snap == .empty) return log.info("no previous clipboard to restore", .{});
+    (switch (snap) {
+        .empty => unreachable,
+        .text => |t| oriel.clipboard.writeText(t),
+        .image => |png| oriel.clipboard.writeImage(png),
+    }) catch |err| return log.warn("restoring the previous clipboard ({s}) failed: {s}", .{ @tagName(snap), @errorName(err) });
+    log.info("previous clipboard restored ({s})", .{@tagName(snap)});
 }
 
 // ---- the trigger (hotkey / tray / --trigger) -------------------------------------------
@@ -341,9 +398,13 @@ fn triggerWorker() void {
 }
 
 /// The clipboard now: text when there is some, else an image; empty when
-/// neither (read errors are ignored: the trigger's snapshot is best effort).
+/// neither, or when it can't be read: an action then goes on without a
+/// clipboard to restore, and the log says why.
 fn readClipboard() Content {
-    return readClipboardChecked() catch .empty;
+    return readClipboardChecked() catch |err| {
+        log.warn("the clipboard can't be read ({s}): it will not be restored", .{@errorName(err)});
+        return .empty;
+    };
 }
 
 /// Like `readClipboard`, but an error when the clipboard can't be read at all.
@@ -358,6 +419,9 @@ fn readClipboardChecked() !Content {
     if (oriel.clipboard.readImage(gpa)) |maybe| {
         if (maybe) |png| return .{ .image = png };
     } else |err| if (text_err != null) return err;
+    // GTK reports an empty clipboard as ClipboardReadFailed; anything else
+    // (a timeout, out of memory) is not "empty".
+    if (text_err) |err| if (err != error.ClipboardReadFailed) return err;
     return .empty;
 }
 
@@ -420,7 +484,10 @@ pub fn probeInput() void {
 /// The clipboard's text, when there is any (the summary window's link
 /// box prefills from it: the URL is usually just copied).
 pub fn clipboard_text(arena: std.mem.Allocator) ![]const u8 {
-    const t = oriel.clipboard.readText(gpa) catch return "";
+    const t = oriel.clipboard.readText(gpa) catch |err| {
+        log.warn("the clipboard's text can't be read: {s}", .{@errorName(err)});
+        return "";
+    };
     defer gpa.free(t);
     return arena.dupe(u8, t);
 }
@@ -563,7 +630,13 @@ pub fn process_text_stream(arena: std.mem.Allocator, args: struct { action: []co
 /// The menu closed without pasting (Escape, Close, a cancelled or failed
 /// action): put back what the clipboard held before the trigger's copy,
 /// unless the clipboard changed since (the user copied something else).
+/// Also called when `deliver` hides the menu: it has taken the snapshot then,
+/// and nothing happens here.
 pub fn menu_dismissed(_: std.mem.Allocator) void {
+    dismissOn(Desktop{});
+}
+
+fn dismissOn(desktop: anytype) void {
     state_mutex.lockUncancelable(services.io());
     const snap = snapshot;
     snapshot = .empty;
@@ -575,7 +648,10 @@ pub fn menu_dismissed(_: std.mem.Allocator) void {
     defer if (copied) |c| gpa.free(c);
     if (snap == .empty) return;
     const still_selection = blk: {
-        const now = oriel.clipboard.readText(gpa) catch break :blk false;
+        const now = desktop.readText() catch |err| {
+            log.warn("the clipboard can't be read ({s}): the previous one is not restored", .{@errorName(err)});
+            break :blk false;
+        };
         defer gpa.free(now);
         // An image selection has no text to compare: the clipboard then holds no text.
         break :blk if (copied) |c| std.mem.eql(u8, now, c) else std.mem.trim(u8, now, " \t\r\n").len == 0;
@@ -584,7 +660,98 @@ pub fn menu_dismissed(_: std.mem.Allocator) void {
         snap.deinit();
         return;
     }
-    restoreSnapshot(snap, 0);
+    desktop.restore(snap, 0);
+}
+
+/// A clipboard and an app to paste into. Hiding the menu runs the page's
+/// `menu_dismissed`, as the real window does (Menu.tsx, visibilitychange).
+const TestDesktop = struct {
+    clipboard: []const u8,
+    buf: [32]u8 = undefined,
+    pasted: []const u8 = "",
+    pasted_buf: [32]u8 = undefined,
+    fail_write: bool = false,
+    fail_paste: bool = false,
+
+    fn readText(d: *TestDesktop) ![]u8 {
+        return gpa.dupe(u8, d.clipboard);
+    }
+
+    fn writeText(d: *TestDesktop, text: []const u8) !void {
+        if (d.fail_write) return error.ClipboardSetFailed;
+        d.clipboard = std.fmt.bufPrint(&d.buf, "{s}", .{text}) catch unreachable;
+    }
+
+    fn canPaste(_: *TestDesktop, _: Settings) bool {
+        return true;
+    }
+
+    fn hideMenu(d: *TestDesktop) void {
+        dismissOn(d);
+    }
+
+    fn paste(d: *TestDesktop) !void {
+        if (d.fail_paste) return error.NoKeyboard;
+        d.pasted = std.fmt.bufPrint(&d.pasted_buf, "{s}", .{d.clipboard}) catch unreachable;
+    }
+
+    fn restore(d: *TestDesktop, snap: Content, _: u64) void {
+        defer snap.deinit();
+        if (snap == .text) d.writeText(snap.text) catch unreachable;
+    }
+
+    /// The state after a trigger: `old` was copied before, `selection` now.
+    fn trigger(old: []const u8, selection: []const u8) !TestDesktop {
+        replace(&snapshot, if (old.len > 0) .{ .text = try gpa.dupe(u8, old) } else .empty);
+        replace(&current_input, .{ .text = try gpa.dupe(u8, selection) });
+        return .{ .clipboard = selection };
+    }
+
+    fn reset() void {
+        replace(&snapshot, .empty);
+        replace(&current_input, .empty);
+    }
+};
+
+test "deliver pastes the result and restores the clipboard although hiding dismisses the menu" {
+    defer TestDesktop.reset();
+    // "same": the text was already right, so the result equals the selection.
+    for ([_][]const u8{ "result", "same" }) |output| {
+        var d = try TestDesktop.trigger("old", "same");
+        const r = try deliverTo(&d, output, .{});
+        try std.testing.expect(r.pasted);
+        try std.testing.expectEqualStrings(output, d.pasted);
+        try std.testing.expectEqualStrings("old", d.clipboard);
+    }
+}
+
+test "without a previous clipboard, or when the paste fails, the result stays on it" {
+    defer TestDesktop.reset();
+    var empty = try TestDesktop.trigger("", "selection");
+    _ = try deliverTo(&empty, "result", .{});
+    try std.testing.expectEqualStrings("result", empty.clipboard);
+
+    var failing = try TestDesktop.trigger("old", "same");
+    failing.fail_paste = true;
+    const r = try deliverTo(&failing, "same", .{});
+    try std.testing.expect(!r.pasted and r.manual);
+    try std.testing.expectEqualStrings("same", failing.clipboard);
+}
+
+test "dismissing the menu restores the clipboard, also after a failed write" {
+    defer TestDesktop.reset();
+    var d = try TestDesktop.trigger("old", "selection");
+    d.fail_write = true;
+    try std.testing.expectError(error.CommandFailed, deliverTo(&d, "result", .{}));
+    d.fail_write = false;
+    dismissOn(&d);
+    try std.testing.expectEqualStrings("old", d.clipboard);
+
+    // The user copied something else while the menu was open: that stays.
+    var changed = try TestDesktop.trigger("old", "selection");
+    changed.clipboard = "newer";
+    dismissOn(&changed);
+    try std.testing.expectEqualStrings("newer", changed.clipboard);
 }
 
 var menu_cancel: std.atomic.Value(u64) = .init(0);

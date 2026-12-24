@@ -169,7 +169,7 @@ pub const Commands = struct {
         "research_embed_pending",    "research_add_video",        "research_video_helpers", "research_chat",
         "research_ask",              "research_delete_answer",    "research_topics",        "research_add_topic",
         "research_remove_topic",     "research_rename_topic",     "research_delete_topic",  "research_suggest_topics",
-        "research_set_auto_topics",  "research_run_again",
+        "research_set_auto_topics",  "research_run_again",        "clipboard_text",
     };
 
     pub fn get_settings(arena: std.mem.Allocator) !Settings {
@@ -839,4 +839,15 @@ fn onLifecycle(event: oriel.lifecycle.Event) void {
     // A video import ends with the app: its download is killed and its
     // job folder deleted before the process goes.
     research_ui.videoShutdown();
+}
+
+test "commands that read the clipboard run on a worker" {
+    // On the main thread `oriel.clipboard.readText` is error.WouldBlockMainThread.
+    for ([_][]const u8{ "clipboard_text", "get_selection", "menu_dismissed" }) |name| {
+        var on_worker = false;
+        inline for (Commands.async_commands) |async_name| {
+            on_worker = on_worker or std.mem.eql(u8, async_name, name);
+        }
+        try std.testing.expect(on_worker);
+    }
 }

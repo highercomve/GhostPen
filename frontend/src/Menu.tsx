@@ -416,8 +416,8 @@ export default function Menu() {
   };
 
   // Closed from outside (the window manager's close, e.g. Super+Q): the same
-  // clean-up as Esc. After a paste the backend already restored the clipboard,
-  // so the dismissal changes nothing then.
+  // clean-up as Esc. When the backend hides the menu to paste, it looks
+  // after the clipboard itself, and the dismissal changes nothing.
   const viewRef = useRef(view);
   viewRef.current = view;
   useEffect(() => {
