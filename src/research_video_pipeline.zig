@@ -785,9 +785,12 @@ test "frames described on several threads keep their order; a model that is gone
             try testing.expectEqual(frames.len, asked);
             for (results, 0..) |frame, i| try testing.expectEqualStrings(try std.fmt.allocPrint(a, "picture {d}", .{i}), frame.?.text);
         } else {
-            // Up to one request per other thread was already on its way.
+            // Up to one request per other thread was already on its way. Each of
+            // those threads may also note its last success late, which starts the
+            // count of refusals in a row again.
             const patience = if (case.works_for == 0) 1 else types.max_refused_in_a_row;
-            try testing.expect(asked <= case.works_for + patience + case.at_once - 1);
+            const others = case.at_once - 1;
+            try testing.expect(asked <= case.works_for + patience + others * (patience - 1) + others);
             try testing.expectEqualStrings("gone", count.why_refused);
         }
         // Only a described frame keeps its picture.
