@@ -4,6 +4,26 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-24
+
+### Changed
+
+- Oriel 0.22.1. GhostPen's own memory now comes from its zigward allocator,
+  which stops the app at a double free or a write past the end instead of
+  letting it corrupt memory.
+
+### Fixed
+
+- The clipboard comes back after an action. What you had copied, text or a
+  picture, was replaced by the result. When the text needed no change, the
+  old clipboard was even pasted into the document in its place.
+- Closing the menu always cancels its action. After pressing the shortcut
+  again while one was running, Escape closed the menu but the result was
+  still pasted later, into whatever had the focus. The clipboard from before
+  the first press is kept as well.
+- Linux: the Paste button of Summarize a link works, and a link you just
+  copied is filled in.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
