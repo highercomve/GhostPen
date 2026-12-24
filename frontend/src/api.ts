@@ -195,7 +195,7 @@ export const fetchModels = (baseUrl: string, apiKey: string) =>
   invoke<string[]>("fetch_models", { baseUrl, apiKey });
 export const getStatus = () => invoke<Status>("get_status");
 export const getSelection = () => invoke<SelectionInfo>("get_selection");
-export const extractImageText = () => invoke<string>("extract_image_text");
+export const extractImageText = (request: number) => invoke<string>("extract_image_text", { request });
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 /** Paste a result that was shown (not pasted) in the menu: clipboard + Ctrl+V into the app underneath. */
 export const pasteResult = (text: string) => invoke<ProcessResult>("paste_result", { text });
@@ -268,11 +268,11 @@ export const ttsStop = () => invoke<void>("tts_stop");
 export type Level = "subtle" | "balanced" | "strong";
 export const LEVELS: Level[] = ["subtle", "balanced", "strong"];
 
-export const processAiAction = (action: string, targetLang: string | null, level: Level, show = false) =>
-  invoke<ProcessResult>("process_ai_action", { action, targetLang, level, show });
+export const processAiAction = (action: string, targetLang: string | null, level: Level, show: boolean, request: number) =>
+  invoke<ProcessResult>("process_ai_action", { action, targetLang, level, show, request });
 /** Freeform instruction (menu prompt bar) applied to the selection, pasted back like an action. */
-export const processAiCustom = (instruction: string, show = false) =>
-  invoke<ProcessResult>("process_ai_custom", { instruction, show });
+export const processAiCustom = (instruction: string, show: boolean, request: number) =>
+  invoke<ProcessResult>("process_ai_custom", { instruction, show, request });
 /** Reads the URL, summarizes it and opens the summary window (the answer streams there).
  *  `level` is the summary's depth (web_page.Level): "brief", "standard" or "detailed".
  *  `thinking` requests exposed model thinking for this run. */
@@ -533,6 +533,8 @@ export interface LlmProgress {
 }
 
 /** Stop the running request (built-in model only). */
+/** The number the menu's next request passes along: `cancelAi` ends the requests with an earlier one. */
+export const menuRequest = () => invoke<number>("menu_request");
 export const cancelAi = (scope: "menu" | "summary" = "menu") => invoke<void>("cancel_ai", { scope });
 export const llmModelsStatus = () => invoke<LlmStatus>("llm_models_status");
 /** Resolves when the download finishes; progress arrives as `ghostpen://llm-download`. */

@@ -30,6 +30,14 @@ const Content = union(enum) {
             .text, .image => |b| gpa.free(b),
         }
     }
+
+    fn eql(self: Content, other: Content) bool {
+        return switch (self) {
+            .empty => other == .empty,
+            .text => |b| other == .text and std.mem.eql(u8, b, other.text),
+            .image => |b| other == .image and std.mem.eql(u8, b, other.image),
+        };
+    }
 };
 
 var state_mutex: std.Io.Mutex = .init;
@@ -57,6 +65,17 @@ fn returnSnapshot(snap: Content) void {
     state_mutex.lockUncancelable(services.io());
     defer state_mutex.unlock(services.io());
     if (snapshot == .empty) snapshot = snap else snap.deinit();
+}
+
+/// A trigger found `now` on the clipboard. With the menu still open from the
+/// last one, that is the selection it copied, and the snapshot already holds
+/// what was there before.
+fn keepSnapshot(now: Content) void {
+    state_mutex.lockUncancelable(services.io());
+    defer state_mutex.unlock(services.io());
+    if (snapshot != .empty and now.eql(current_input)) return now.deinit();
+    snapshot.deinit();
+    snapshot = now;
 }
 
 /// What `deliver` and `menu_dismissed` do to the desktop; the tests bring
@@ -200,9 +219,8 @@ fn emitFirstProgress(profile: settings_mod.Profile) []const u8 {
 /// A menu action's completion, telling the menu how it goes
 /// (ghostpen://ai-progress). The built-in model streams, so the tokens are
 /// counted as they come; a connected service is one request.
-fn completeWithProgress(arena: std.mem.Allocator, input: ai.Request) ![]const u8 {
-    var req = input;
-    req.cancellation = local_llm.Cancellation.snapshot(&menu_cancel);
+fn completeWithProgress(arena: std.mem.Allocator, req: ai.Request) ![]const u8 {
+    if (req.cancellation) |c| if (c.cancelled()) return requestCancelled();
     const local = req.profile.isLocal();
     const model = emitFirstProgress(req.profile);
     if (!local) return complete(arena, req);
@@ -305,6 +323,20 @@ pub fn pasteFromWindow(label: []const u8, output: []const u8, s: Settings) !bool
     return true;
 }
 
+fn requestCancelled() error{CommandFailed} {
+    log.info("the menu's request was cancelled", .{});
+    return oriel.ipc.fail("Request cancelled.", .{});
+}
+
+/// What happens to an action's result: shown, pasted, or nothing when the
+/// menu was closed meanwhile. The last look at `cancellation`: `deliver`
+/// hides the menu, and the page then cancels as for any closed menu.
+fn finishAction(desktop: anytype, cancellation: local_llm.Cancellation, output: []const u8, s: Settings, show: bool) !ProcessResult {
+    if (cancellation.cancelled()) return requestCancelled();
+    if (show or s.showResults()) return showResult(output);
+    return deliverTo(desktop, output, s);
+}
+
 /// The result stays in the menu (with Copy): nothing pasted, the clipboard
 /// untouched, e.g. for text selected in something read-only.
 fn showResult(output: []const u8) ProcessResult {
@@ -377,11 +409,13 @@ pub fn triggerMenuFlow() void {
 fn triggerWorker() void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
+    // The menu starts over: a request still running is for the last selection.
+    cancel_ai(gpa, .{});
     const s = services.context.?.shared.get(services.io(), arena_state.allocator()) catch Settings{};
     waitForInputProbe();
 
     if (useSynthetic(s)) {
-        replace(&snapshot, readClipboard());
+        keepSnapshot(readClipboard());
         if (oriel.input.available) oriel.input.copy() catch |err| log.warn("synthetic copy failed: {s}", .{@errorName(err)});
         services.io().sleep(.fromMilliseconds(80), .awake) catch {};
     } else {
@@ -514,8 +548,8 @@ pub fn get_selection(arena: std.mem.Allocator) !SelectionInfo {
 
 /// OCR of the selected image through the vision model; the text becomes
 /// the working selection.
-pub fn extract_image_text(arena: std.mem.Allocator) ![]const u8 {
-    const cancellation = local_llm.Cancellation.snapshot(&menu_cancel);
+pub fn extract_image_text(arena: std.mem.Allocator, args: struct { request: u64 }) ![]const u8 {
+    const cancellation = menuCancellation(args.request);
     try acquireBusy();
     defer services.context.?.busy.store(false, .release);
     const s = try services.context.?.shared.get(services.io(), arena);
@@ -551,6 +585,7 @@ pub fn extract_image_text(arena: std.mem.Allocator) ![]const u8 {
             oriel.ipc.fail("{s}", .{diag.message}),
         else => return err,
     };
+    if (cancellation.cancelled()) return requestCancelled();
     replace(&current_input, .{ .text = try gpa.dupe(u8, text) });
     return text;
 }
@@ -571,27 +606,27 @@ pub fn paste_result(arena: std.mem.Allocator, args: struct { text: []const u8 })
 
 /// `show`: keep the result in the menu (Shift+action) instead of pasting
 /// it over the selection; also when Settings say "show".
-pub fn process_ai_action(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, show: bool = false }) !ProcessResult {
+pub fn process_ai_action(arena: std.mem.Allocator, args: struct { action: []const u8, targetLang: ?[]const u8 = null, level: ?[]const u8 = null, show: bool = false, request: u64 }) !ProcessResult {
+    const cancellation = menuCancellation(args.request);
     try acquireBusy();
     defer services.context.?.busy.store(false, .release);
     const s = try services.context.?.shared.get(services.io(), arena);
     const text = try selectionText(arena);
     log.info("action {s}{s}{s} ({s}) on {d} chars", .{ args.action, if (args.targetLang != null) " → " else "", args.targetLang orelse "", args.level orelse "balanced", text.len });
     const r = try resolveAction(arena, s, args.action, args.targetLang, parseLevel(args.level));
-    const output = try completeWithProgress(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = text } });
-    if (args.show or s.showResults()) return showResult(output);
-    return deliver(output, s);
+    const output = try completeWithProgress(arena, .{ .profile = r.profile, .system = r.system, .user = .{ .text = text }, .cancellation = cancellation });
+    return finishAction(Desktop{}, cancellation, output, s, args.show);
 }
 
-pub fn process_ai_custom(arena: std.mem.Allocator, args: struct { instruction: []const u8, show: bool = false }) !ProcessResult {
+pub fn process_ai_custom(arena: std.mem.Allocator, args: struct { instruction: []const u8, show: bool = false, request: u64 }) !ProcessResult {
+    const cancellation = menuCancellation(args.request);
     try acquireBusy();
     defer services.context.?.busy.store(false, .release);
     const s = try services.context.?.shared.get(services.io(), arena);
     const text = try selectionText(arena);
     const system = try ai.instructionPrompt(arena, args.instruction);
-    const output = try completeWithProgress(arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text } });
-    if (args.show or s.showResults()) return showResult(output);
-    return deliver(output, s);
+    const output = try completeWithProgress(arena, .{ .profile = s.activeProfile(), .system = system, .user = .{ .text = text }, .cancellation = cancellation });
+    return finishAction(Desktop{}, cancellation, output, s, args.show);
 }
 
 /// Playground: transform text directly, no clipboard.
@@ -664,7 +699,8 @@ fn dismissOn(desktop: anytype) void {
 }
 
 /// A clipboard and an app to paste into. Hiding the menu runs the page's
-/// `menu_dismissed`, as the real window does (Menu.tsx, visibilitychange).
+/// `cancel_ai` and `menu_dismissed`, as the real window does (Menu.tsx,
+/// visibilitychange).
 const TestDesktop = struct {
     clipboard: []const u8,
     buf: [32]u8 = undefined,
@@ -687,6 +723,7 @@ const TestDesktop = struct {
     }
 
     fn hideMenu(d: *TestDesktop) void {
+        cancel_ai(gpa, .{});
         dismissOn(d);
     }
 
@@ -718,11 +755,58 @@ test "deliver pastes the result and restores the clipboard although hiding dismi
     // "same": the text was already right, so the result equals the selection.
     for ([_][]const u8{ "result", "same" }) |output| {
         var d = try TestDesktop.trigger("old", "same");
-        const r = try deliverTo(&d, output, .{});
+        const r = try finishAction(&d, menuCancellation(menu_request(gpa)), output, .{}, false);
         try std.testing.expect(r.pasted);
         try std.testing.expectEqualStrings(output, d.pasted);
         try std.testing.expectEqualStrings("old", d.clipboard);
     }
+}
+
+test "a trigger while the menu is open keeps the clipboard from before the first" {
+    defer TestDesktop.reset();
+    var d = try TestDesktop.trigger("old", "selection");
+    keepSnapshot(.{ .text = try d.readText() });
+    dismissOn(&d);
+    try std.testing.expectEqualStrings("old", d.clipboard);
+
+    // Something else was copied since: that is what to restore.
+    d = try TestDesktop.trigger("old", "selection");
+    d.clipboard = "newer";
+    keepSnapshot(.{ .text = try d.readText() });
+    d.clipboard = "selection";
+    dismissOn(&d);
+    try std.testing.expectEqualStrings("newer", d.clipboard);
+}
+
+test "a cancelled request sends and pastes nothing" {
+    defer TestDesktop.reset();
+    // Before the request's worker got to run.
+    const waiting = menuCancellation(menu_request(gpa));
+    cancel_ai(gpa, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.CommandFailed, completeWithProgress(arena.allocator(), .{
+        .profile = (Settings{}).activeProfile(),
+        .system = "",
+        .user = .{ .text = "selection" },
+        .cancellation = waiting,
+    }));
+
+    // After the answer, before its delivery; also when it would be shown.
+    for ([_]bool{ false, true }) |show| {
+        var d = try TestDesktop.trigger("old", "selection");
+        const done = menuCancellation(menu_request(gpa));
+        cancel_ai(gpa, .{});
+        dismissOn(&d);
+        try std.testing.expectError(error.CommandFailed, finishAction(&d, done, "result", .{}, show));
+        try std.testing.expectEqualStrings("", d.pasted);
+        try std.testing.expectEqualStrings("old", d.clipboard);
+    }
+
+    // Another window's Stop leaves the menu's request alone.
+    const running = menuCancellation(menu_request(gpa));
+    cancel_ai(gpa, .{ .scope = .summary });
+    try std.testing.expect(!running.cancelled());
 }
 
 test "without a previous clipboard, or when the paste fails, the result stays on it" {
@@ -756,6 +840,17 @@ test "dismissing the menu restores the clipboard, also after a failed write" {
 
 var menu_cancel: std.atomic.Value(u64) = .init(0);
 pub var summary_cancel: std.atomic.Value(u64) = .init(0);
+
+/// The number the menu's next request passes along; `cancel_ai` ends every
+/// request with an earlier one. Both run on the main thread, in the page's
+/// order, so a cancel also reaches a request still waiting for a worker.
+pub fn menu_request(_: std.mem.Allocator) u64 {
+    return menu_cancel.load(.acquire);
+}
+
+fn menuCancellation(request: u64) local_llm.Cancellation {
+    return .{ .generation = &menu_cancel, .started = request };
+}
 
 /// Cancel only the request that belongs to the window issuing Stop.
 pub fn cancel_ai(_: std.mem.Allocator, args: struct { scope: enum { menu, summary } = .menu }) void {

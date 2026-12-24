@@ -27,6 +27,7 @@ import {
   dismissMenu,
   PASTE_KEYS,
   cancelAi,
+  menuRequest,
   openSettings,
   openPlayground,
   TRANSLATE_LANGUAGES,
@@ -175,20 +176,42 @@ export default function Menu() {
     };
   }, []);
 
+  // The menu's requests, counted: only the latest may change the view. One that was
+  // cancelled still ends, maybe while the next one is loading.
+  const latest = useRef(0);
+  const ask = useCallback(async <T,>(label: string, send: (request: number) => Promise<T>, done: (value: T) => void) => {
+    const id = ++latest.current;
+    setProgress(null);
+    setView({ kind: "loading", label });
+    try {
+      const request = await menuRequest();
+      if (id !== latest.current) return;
+      const value = await send(request);
+      if (id === latest.current) done(value);
+    } catch (e) {
+      if (id === latest.current) setView({ kind: "error", message: String(e) });
+    }
+  }, []);
+  // Whatever the view says: a request must never outlive the menu and paste later.
+  const cancelRequest = useCallback(() => {
+    latest.current += 1;
+    cancelAi().catch(() => {});
+  }, []);
+  const dismiss = useCallback(() => {
+    cancelRequest();
+    dismissMenu();
+  }, [cancelRequest]);
+
   const run = useCallback(
-    async (action: string, targetLang: string | null, label: string) => {
-      setProgress(null);
-      setView({ kind: "loading", label });
-      try {
-        // Shift held (key or click): show the result here instead of pasting.
-        const result = await processAiAction(action, targetLang, level, shiftHeld.current);
-        if (targetLang) resultVoiceLang.current = targetLang; else resultVoiceLang.current = "";
+    (action: string, targetLang: string | null, label: string) => {
+      // Shift held (key or click): show the result here instead of pasting.
+      const show = shiftHeld.current;
+      return ask(label, (request) => processAiAction(action, targetLang, level, show, request), (result) => {
+        resultVoiceLang.current = targetLang ?? "";
         setView({ kind: "result", result });
-      } catch (e) {
-        setView({ kind: "error", message: String(e) });
-      }
+      });
     },
-    [level],
+    [ask, level],
   );
 
   // Where the preview text came from. The backend only copies the selection itself when it can
@@ -201,32 +224,23 @@ export default function Menu() {
   const runCustom = useCallback(async () => {
     const instruction = prompt.trim();
     if (!instruction || empty) return;
-    setProgress(null);
-      setView({ kind: "loading", label: instruction });
-    try {
-      const result = await processAiCustom(instruction, shiftHeld.current);
+    const show = shiftHeld.current;
+    await ask(instruction, (request) => processAiCustom(instruction, show, request), (result) => {
       setPrompt("");
       setView({ kind: "result", result });
-    } catch (e) {
-      setView({ kind: "error", message: String(e) });
-    }
-  }, [prompt, empty]);
+    });
+  }, [ask, prompt, empty]);
 
   const doExtractText = useCallback(async () => {
     if (!isImageSelection(selection)) return;
-    setProgress(null);
-      setView({ kind: "loading", label: "Extracting text" });
-    try {
-      const text = await extractImageText();
+    await ask("Extracting text", extractImageText, (text) => {
       setCopied(false);
       setSelection({ kind: "text", text });
       setExtracted(true);
       setExpanded(false);
       setView({ kind: "menu" });
-    } catch (e) {
-      setView({ kind: "error", message: String(e) });
-    }
-  }, [selection]);
+    });
+  }, [ask, selection]);
 
   // Copy the entire current text selection to the clipboard, with transient feedback.
   // Bound to Ctrl/Cmd+C in the menu view — the quick way to grab freshly-extracted text.
@@ -373,6 +387,7 @@ export default function Menu() {
   // regaining focus (e.g. after the AI call completes) would wipe the result the user wants.
   useEffect(() => {
     const unlisten = listen("ghostpen://show", () => {
+      cancelRequest();
       setView({ kind: "menu" });
       setCursor(0);
       setCopied(false);
@@ -381,7 +396,7 @@ export default function Menu() {
     return () => {
       unlisten.then((f) => f());
     };
-  }, [refresh]);
+  }, [refresh, cancelRequest]);
 
   // Plain focus just refreshes the selection/status; it must not change the current view.
   useEffect(() => {
@@ -408,11 +423,9 @@ export default function Menu() {
       setReadStarting(false);
       ttsStop().catch(() => {});
       setVoiceState({ phase: "idle", message: "Stopped", progress: 0, voice: "" });
-    } else if (view.kind === "loading") {
-      cancelAi().catch(() => {});
     }
     setView({ kind: "menu" });
-    dismissMenu();
+    dismiss();
   };
 
   // Closed from outside (the window manager's close, e.g. Super+Q): the same
@@ -425,14 +438,13 @@ export default function Menu() {
     const onHide = () => {
       if (document.visibilityState !== "hidden") return;
       const v = viewRef.current;
-      if (v.kind === "loading") cancelAi().catch(() => {});
       if (v.kind === "reading") ttsStop().catch(() => {});
       setView({ kind: "menu" });
-      dismissMenu();
+      dismiss();
     };
     document.addEventListener("visibilitychange", onHide);
     return () => document.removeEventListener("visibilitychange", onHide);
-  }, []);
+  }, [dismiss]);
 
   // ---- keyboard control --------------------------------------------------------------
   // Escape dismisses reading/the menu; other sub-views return to the menu first.
@@ -452,19 +464,15 @@ export default function Menu() {
         ttsStop().catch(() => {});
         setVoiceState({ phase: "idle", message: "Stopped", progress: 0, voice: "" });
         setView({ kind: "menu" });
-        dismissMenu();
-      } else if (view.kind === "loading") {
-        // Stop the built-in model's answer instead of pasting it later.
-        cancelAi().catch(() => {});
-        setView({ kind: "menu" });
-        dismissMenu();
+        dismiss();
       } else {
-        dismissMenu();
+        setView({ kind: "menu" });
+        dismiss();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [view]);
+  }, [view, dismiss]);
 
   // Menu view: up/down and j/k traverse actions, left/right and h/l change intensity, Enter activates,
   // and 1–9 jump to and run an action directly.
@@ -910,7 +918,7 @@ export default function Menu() {
             <button className="action small" onClick={() => setView({ kind: "menu" })}>
               Back
             </button>
-            <button className="action small" onClick={() => dismissMenu()}>
+            <button className="action small" onClick={dismiss}>
               Close
             </button>
           </div>

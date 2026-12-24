@@ -329,6 +329,8 @@ pub const Commands = struct {
     }
 
     pub const menu_dismissed = actions.menu_dismissed;
+    /// Not async, like cancel_ai: they must run in the page's order.
+    pub const menu_request = actions.menu_request;
     pub const cancel_ai = actions.cancel_ai;
 
     /// Free the built-in model's memory now.
