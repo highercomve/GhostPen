@@ -21,6 +21,13 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
   again while one was running, Escape closed the menu but the result was
   still pasted later, into whatever had the focus. The clipboard from before
   the first press is kept as well.
+- The menu's shortcut works on the text that is selected. Its own keys were
+  often still down when GhostPen copied the selection, so nothing was copied:
+  the menu showed what was on the clipboard as the selected text, and an
+  action replaced the selection with a result made from that. GhostPen now
+  waits for the keys, and checks that something was copied.
+- With nothing selected, the menu says that its text is from the clipboard,
+  and shows a result instead of pasting it.
 - Linux: the Paste button of Summarize a link works, and a link you just
   copied is filled in.
 

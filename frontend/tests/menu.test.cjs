@@ -16,7 +16,7 @@ const React = require('react');
 const { createRoot } = require('react-dom/client');
 const { act } = React;
 const directory = mkdtempSync(path.join(tmpdir(), 'ghostpen-menu-test-'));
-let Menu, root, listeners, calls, running, answerRequest, visibility;
+let Menu, root, listeners, calls, running, answerRequest, visibility, selection;
 
 before(async () => {
   const outfile = path.join(directory, 'Menu.cjs');
@@ -61,6 +61,7 @@ beforeEach(async () => {
   calls = [];
   running = [];
   answerRequest = async () => 7;
+  selection = { kind: 'text', text: 'teh text', from_clipboard: false };
   visibility = 'visible';
   Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
   window.hideMenu = async () => { calls.push({ name: 'hide' }); };
@@ -72,7 +73,7 @@ beforeEach(async () => {
     },
     async invoke(name, args) {
       calls.push({ name, args });
-      if (name === 'get_selection') return { kind: 'text', text: 'teh text' };
+      if (name === 'get_selection') return selection;
       if (name === 'get_settings') return { customActions: [] };
       if (name === 'tts_state') return { phase: 'idle', message: '', progress: 0, voice: '' };
       if (name === 'menu_request') return answerRequest();
@@ -107,6 +108,14 @@ test('the end of a cancelled request leaves the next one on screen, and Escape c
   await press('Escape');
   assert.ok(count('cancel_ai') > cancels);
   assert.equal(count('menu_dismissed'), dismissals + 1);
+});
+
+test('text that was not selected is never called selected', async () => {
+  assert.match(text(), /Selected text · 8 chars/);
+  selection = { kind: 'text', text: 'copied before', from_clipboard: true };
+  await trigger();
+  assert.match(text(), /From clipboard · 13 chars · nothing selected/);
+  assert.doesNotMatch(text(), /Selected text/);
 });
 
 test('a trigger while a request is loading cancels it', async () => {

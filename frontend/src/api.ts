@@ -139,7 +139,8 @@ export const systemAiDownload = () => invoke<void>("system_ai_download");
 
 export type SelectionInfo =
   | { kind: "empty" }
-  | { kind: "text"; text: string }
+  /** `from_clipboard`: nothing was selected, this was on the clipboard before. */
+  | { kind: "text"; text: string; from_clipboard?: boolean }
   | { kind: "image"; preview: string; width: number; height: number };
 
 export interface CaptionsStatus {

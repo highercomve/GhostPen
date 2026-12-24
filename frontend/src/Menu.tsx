@@ -216,7 +216,9 @@ export default function Menu() {
 
   // Where the preview text came from. The backend only copies the selection itself when it can
   // send keystrokes; in manual mode the text is whatever was already on the clipboard.
-  const sourceLabel = extracted ? "Text from image" : status?.manual_mode ? "From clipboard" : "Selected text";
+  // With nothing selected it is what was copied before, and a result is shown instead of pasted.
+  const fromClipboard = isTextSelection(selection) && !!selection.from_clipboard && !status?.manual_mode;
+  const sourceLabel = extracted ? "Text from image" : status?.manual_mode || fromClipboard ? "From clipboard" : "Selected text";
 
   const empty = isEmptySelection(selection) || (isTextSelection(selection) && selection.text.trim().length === 0);
 
@@ -731,6 +733,7 @@ export default function Menu() {
                 <div className="copy-bar">
                   <span className="copy-bar-count">
                     <strong>{sourceLabel}</strong> · {selection.text.length.toLocaleString()} chars
+                    {fromClipboard && !extracted && " · nothing selected"}
                   </span>
                   <button
                     className={`copy-bar-btn ${copied ? "done" : ""}`}
