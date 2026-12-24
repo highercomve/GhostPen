@@ -8,7 +8,7 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
 ### Changed
 
-- Oriel 0.22.1. GhostPen's own memory now comes from its zigward allocator,
+- Oriel 0.22.2. GhostPen's own memory now comes from its zigward allocator,
   which stops the app at a double free or a write past the end instead of
   letting it corrupt memory.
 

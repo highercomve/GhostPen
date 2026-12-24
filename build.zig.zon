@@ -6,8 +6,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .oriel = .{
-            .url = "git+https://github.com/highercomve/Oriel?ref=fix-shortcut-copy#c0e9034946894f1da02c5ecfa86c6fd6e1ba39ef",
-            .hash = "oriel-0.22.1-K1NO5eSNBgG6Wjbk-DSAWitO2FsjnbFP6D_Grksrx84B",
+            .url = "git+https://github.com/highercomve/Oriel?ref=v0.22.2#4512d65736d9fea2b2f24f73ed4c9b0dd503cf37",
+            .hash = "oriel-0.22.2-K1NO5eSNBgF9qD6NHQQpzo3lBefudELkBx-sBoFvTL-N",
         },
         .zigimg = .{
             .url = "git+https://github.com/zigimg/zigimg#b99b9d48899e90ef330f143b096e31cc245ea70a",
