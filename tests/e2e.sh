@@ -15,6 +15,11 @@ out="${OUT:-$tmp}"
 # Xvfb has no Vulkan presentation: GTK draws in software.
 export GSK_RENDERER=cairo
 export XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_CACHE_HOME=$tmp/cache
+# The model service announces itself in here: not over the real GhostPen's file.
+export XDG_RUNTIME_DIR=$tmp/run; mkdir -m 700 "$XDG_RUNTIME_DIR"
+# Where the Playground's 640x620 window has them (playground-stream.png): move
+# these when its layout changes.
+input="300 350" proofread="70 114" result="300 540"
 mkdir -p "$XDG_CONFIG_HOME/dev.ghostpen.Oriel"
 printf '{"settings":{"activeProfileId":"m","profiles":[{"id":"m","name":"Mock","baseUrl":"http://127.0.0.1:18765/v1","model":"mock","temperature":0.2}]}}' \
   > "$XDG_CONFIG_HOME/dev.ghostpen.Oriel/settings.json"
@@ -25,7 +30,7 @@ sleep 4
 
 "$app" --playground; sleep 2
 wid=$(xdotool search --name "GhostPen Playground" | head -1)
-xdotool windowfocus --sync "$wid"; xdotool mousemove 300 130 click 1; sleep 0.3
+xdotool windowfocus --sync "$wid"; xdotool mousemove $input click 1; sleep 0.3
 xdotool type --delay 10 "teh quick brown fox"; xdotool key ctrl+a; sleep 0.3
 "$app" --trigger; sleep 2
 import -window root "$out/menu.png"
@@ -33,7 +38,7 @@ xdotool key 1; sleep 2.5
 import -window root "$out/pasted.png"
 
 # The Playground input now holds the mock's answer: select it and read it back.
-xdotool windowfocus --sync "$wid"; xdotool mousemove 300 130 click 1; xdotool key ctrl+a ctrl+c; sleep 0.5
+xdotool windowfocus --sync "$wid"; xdotool mousemove $input click 1; xdotool key ctrl+a ctrl+c; sleep 0.5
 got=$(xsel -ob)
 if [ "$got" = "OK: TEH QUICK BROWN FOX" ]; then
   echo "ok: pasted \"$got\""
@@ -42,9 +47,9 @@ else
 fi
 
 # Playground streaming: Proofread button → chunks → done, in the Result box.
-xdotool mousemove 63 273 click 1; sleep 3
+xdotool mousemove $proofread click 1; sleep 3
 import -window root "$out/playground-stream.png"
-xdotool mousemove 300 430 click 1; xdotool key ctrl+a ctrl+c; sleep 0.5
+xdotool mousemove $result click 1; xdotool key ctrl+a ctrl+c; sleep 0.5
 got=$(xsel -ob)
 if [ "$got" = "OK: OK: TEH QUICK BROWN FOX" ]; then
   echo "ok: streamed \"$got\""
