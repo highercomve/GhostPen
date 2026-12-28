@@ -4,11 +4,18 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-28
+
 ### Changed
 
 - Oriel 0.22.3, whose zigward 0.2.0 catches more memory mistakes: a resize
   after the free, two threads freeing the same memory, and writes to larger
   blocks after they were freed.
+
+### Fixed
+
+- Quitting GhostPen no longer crashes it when a program is still using its
+  model service.
 
 ## [0.7.1] - 2026-12-24
 
