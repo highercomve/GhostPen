@@ -448,6 +448,7 @@ zig build test            # AI client, settings, images, models
 zig build atlas           # map the code, find duplication and memory mistakes (zig-out/atlas)
 tests/e2e.sh              # headless: select → trigger → Proofread → pasted; Playground streaming
 tests/e2e-audio.sh        # headless: captions overlay, dictation → proofread → clipboard
+tests/quit.sh             # headless: quits while clients use the model service
 RECORD_ONLY=1 tests/e2e-meetings.sh # Meetings recorder → transcript, summary, playback
 ```
 
