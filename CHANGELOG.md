@@ -4,6 +4,12 @@ This changelog follows the repository's release tags. There is no v0.2.1 tag.
 
 ## [Unreleased]
 
+### Changed
+
+- Oriel 0.22.3, whose zigward 0.2.0 catches more memory mistakes: a resize
+  after the free, two threads freeing the same memory, and writes to larger
+  blocks after they were freed.
+
 ## [0.7.1] - 2026-12-24
 
 ### Changed
