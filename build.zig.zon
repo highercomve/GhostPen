@@ -6,8 +6,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .oriel = .{
-            .url = "git+https://github.com/highercomve/Oriel?ref=v0.22.2#4512d65736d9fea2b2f24f73ed4c9b0dd503cf37",
-            .hash = "oriel-0.22.2-K1NO5eSNBgF9qD6NHQQpzo3lBefudELkBx-sBoFvTL-N",
+            .url = "git+https://github.com/highercomve/Oriel?ref=v0.22.3#e21b24f2b03eacf03512b0a0305cfbd7194a93cc",
+            .hash = "oriel-0.22.3-K1NO5RiRBgGSGmj7bzu3X2vg_slbvgFdECRiFRkKOQXp",
         },
         .zigimg = .{
             .url = "git+https://github.com/zigimg/zigimg#b99b9d48899e90ef330f143b096e31cc245ea70a",
@@ -20,6 +20,11 @@
         .sqlite = .{
             .url = "https://sqlite.org/2026/sqlite-autoconf-3530000.tar.gz",
             .hash = "N-V-__8AAKLFwgCn7MNLN51cfPA5SEKd8aTvkeLJI1enM7F-",
+        },
+        // `zig build atlas`: code map, duplication and memory mistakes.
+        .zigatlas = .{
+            .url = "git+https://github.com/highercomve/zigatlas?ref=v0.2.0#0760ca2051f0ffb5f72b80e9f9eb31fee2aa7976",
+            .hash = "zigatlas-0.2.0-zbV5q4jBAwDLacL9KRwXUZLt5hYwVGe1SnSyC03aFpxk",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "frontend", "README.md" },

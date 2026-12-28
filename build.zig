@@ -1,5 +1,6 @@
 const std = @import("std");
 const oriel = @import("oriel");
+const zigatlas = @import("zigatlas");
 
 /// GhostPen's version: the packages, `ghostpen --version`, Settings → About
 /// and the updater all read it from here.
@@ -188,6 +189,10 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addOptions("process_tree_fixture", guard_fixture_options);
     addSqlite(b, tests.root_module);
     b.step("test", "Run the unit tests").dependOn(&b.addRunArtifact(tests).step);
+
+    // zig build atlas: writes zig-out/atlas (ATLAS.md, api.md, atlas.json).
+    // `zig build atlas -- --check warn` fails on duplication and memory mistakes.
+    _ = zigatlas.addAtlasStep(b, .{ .name = "ghostpen" });
 }
 
 /// src/llm_memory.cpp, compiled against the llama.cpp that Oriel builds

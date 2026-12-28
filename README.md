@@ -445,6 +445,7 @@ device such as BlackHole.
 ```sh
 npm --prefix frontend test # Summary component: channels, toggle, Copy/TTS, snapshots
 zig build test            # AI client, settings, images, models
+zig build atlas           # map the code, find duplication and memory mistakes (zig-out/atlas)
 tests/e2e.sh              # headless: select → trigger → Proofread → pasted; Playground streaming
 tests/e2e-audio.sh        # headless: captions overlay, dictation → proofread → clipboard
 RECORD_ONLY=1 tests/e2e-meetings.sh # Meetings recorder → transcript, summary, playback
