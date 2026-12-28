@@ -747,7 +747,13 @@ pub fn main(init: std.process.Init) !u8 {
         return @import("say.zig").run(io, gpa, init.arena.allocator(), init.environ_map, args[2..], tts_ready);
     }
     if (@import("app_launch.zig").earlyExit(gpa, args, tts_ready)) |code| return code;
-    return runDesktop(init, args[1..]);
+    const code = try runDesktop(init, args[1..]);
+    // Returning from `main` frees the environment, the arena and `io`, which
+    // detached threads (the model service's connections, an update check) may
+    // be using: end the process instead. On Android it stays, for the next
+    // launch.
+    if (!builtin.abi.isAndroid()) std.process.exit(code);
+    return code;
 }
 
 /// The commands that run before any of the app is set up: the helper
